@@ -170,6 +170,38 @@ fn where_split_skips_and_after_escape_string() {
     );
 }
 
+// A split condition is dedented, but the continuation line of a multi-line
+// constant in it is part of the value and must keep its leading spaces.
+// lexical::restore_literals puts back the original spelling of the constant.
+#[test]
+fn where_split_keeps_spaces_in_multiline_constant() {
+    for value in ["'p\n    q'", "'p\nq'", "'p\n q'", "'p\n          q'"] {
+        let sqls = [
+            format!("SELECT 1 FROM t WHERE a = E'\\'' AND b = {value}"),
+            format!("SELECT 1 FROM t WHERE a = 1 AND b = {value} AND c = 2"),
+            format!("SELECT 1 FROM t JOIN u ON t.a = u.a AND t.b = {value}"),
+            format!("UPDATE t SET x = 1 WHERE a = 1 AND b = {value}"),
+        ];
+        for sql in &sqls {
+            for style in [
+                Style::River,
+                Style::Mozilla,
+                Style::Aweber,
+                Style::Dbt,
+                Style::Gitlab,
+                Style::Kickstarter,
+                Style::Mattmc3,
+            ] {
+                let result = format(sql, style).unwrap();
+                assert!(
+                    result.contains(value),
+                    "Constant value changed ({style:?}):\n{sql}\n---\n{result}"
+                );
+            }
+        }
+    }
+}
+
 // A `--` inside a constant is not a line comment, so the semicolon stays on
 // the same line.
 #[test]
