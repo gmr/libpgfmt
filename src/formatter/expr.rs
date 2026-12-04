@@ -1821,61 +1821,19 @@ pub(super) fn join_tokens(parts: &[String]) -> String {
 }
 
 /// Returns true when `s` contains whitespace at the top level (outside any
-/// parentheses/brackets and outside quoted strings), indicating a compound
-/// operand such as `a + b` or `foo(x) + 1` rather than a bare identifier,
-/// literal, or single function call.
+/// parentheses/brackets and outside constants, quoted identifiers and
+/// comments), indicating a compound operand such as `a + b` or `foo(x) + 1`
+/// rather than a bare identifier, literal, or single function call.
 fn has_top_level_space(s: &str) -> bool {
     let mut depth: i32 = 0;
-    let mut in_single = false;
-    // True when the current single-quoted string is a PostgreSQL escape string
-    // (E'...'), which uses backslash escaping rather than only '' doubling.
-    let mut escape_string = false;
-    let mut in_double = false;
     let chars: Vec<char> = s.chars().collect();
-    let len = chars.len();
     let mut i = 0;
-    while i < len {
-        let ch = chars[i];
-        if in_single {
-            // In an E'...' string a backslash escapes the next character, so a
-            // \' is not a terminator.
-            if escape_string && ch == '\\' && i + 1 < len {
-                i += 2;
-                continue;
-            }
-            if ch == '\'' {
-                // A doubled '' is an escaped quote, not a terminator.
-                if i + 1 < len && chars[i + 1] == '\'' {
-                    i += 2;
-                    continue;
-                }
-                in_single = false;
-                escape_string = false;
-            }
-            i += 1;
+    while i < chars.len() {
+        if let Some((_, end)) = super::lexical::scan(&chars, i) {
+            i = end;
             continue;
         }
-        if in_double {
-            if ch == '"' {
-                if i + 1 < len && chars[i + 1] == '"' {
-                    i += 2;
-                    continue;
-                }
-                in_double = false;
-            }
-            i += 1;
-            continue;
-        }
-        match ch {
-            '\'' => {
-                in_single = true;
-                // An E/e immediately preceding the quote (and not part of a
-                // longer identifier) marks a backslash-escaped string literal.
-                escape_string = i >= 1
-                    && matches!(chars[i - 1], 'E' | 'e')
-                    && (i < 2 || !(chars[i - 2].is_ascii_alphanumeric() || chars[i - 2] == '_'));
-            }
-            '"' => in_double = true,
+        match chars[i] {
             '(' | '[' => depth += 1,
             ')' | ']' => depth -= 1,
             c if super::lexical::is_separator(c) && depth == 0 => return true,
