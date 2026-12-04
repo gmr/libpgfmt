@@ -41,14 +41,9 @@ impl<'a> Formatter<'a> {
                 }
             };
             let trimmed = result.trim_end_matches(';');
-            // If the last line contains a line comment (--), appending ;
-            // directly would put the semicolon inside the comment.
-            let needs_newline = trimmed
-                .lines()
-                .last()
-                .map(|line| line.contains("--"))
-                .unwrap_or(false);
-            return if needs_newline {
+            // Appending ; after a trailing line comment would put the
+            // semicolon inside the comment.
+            return if lexical::ends_in_line_comment(trimmed) {
                 Ok(format!("{trimmed}\n;"))
             } else {
                 Ok(format!("{trimmed};"))
@@ -2096,28 +2091,31 @@ fn render_aligned_column(
 
 /// Returns true when `s` is a single expression already enclosed in one outer
 /// pair of parentheses, e.g. `(a AND b)` — but not `(a) AND (b)`, where the
-/// first `(` closes before the end. Parentheses inside string literals are
-/// ignored.
+/// first `(` closes before the end. Parentheses inside constants, quoted
+/// identifiers and comments are ignored.
 fn is_wrapped_in_parens(s: &str) -> bool {
-    let s = s.trim();
-    let bytes = s.as_bytes();
-    if bytes.first() != Some(&b'(') || bytes.last() != Some(&b')') {
+    let chars: Vec<char> = s.trim().chars().collect();
+    if chars.first() != Some(&'(') || chars.last() != Some(&')') {
         return false;
     }
     let mut depth = 0usize;
-    let mut in_str = false;
-    for (i, &b) in bytes.iter().enumerate() {
-        match b {
-            b'\'' => in_str = !in_str,
-            b'(' if !in_str => depth += 1,
-            b')' if !in_str => {
+    let mut i = 0;
+    while i < chars.len() {
+        if let Some((_, end)) = lexical::scan(&chars, i) {
+            i = end;
+            continue;
+        }
+        match chars[i] {
+            '(' => depth += 1,
+            ')' => {
                 depth -= 1;
-                if depth == 0 && i != bytes.len() - 1 {
+                if depth == 0 && i != chars.len() - 1 {
                     return false;
                 }
             }
             _ => {}
         }
+        i += 1;
     }
     depth == 0
 }

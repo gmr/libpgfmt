@@ -1168,10 +1168,9 @@ impl<'a> Formatter<'a> {
         let and_kw = self.kw("AND");
         let or_kw = self.kw("OR");
 
-        // Split on AND/OR that appear as whole words outside strings and parens.
-        // Handles: single-quoted strings (''), double-quoted identifiers (""),
-        // dollar-quoted strings ($$..$$, $tag$..$tag$), E'...' escape strings,
-        // and BETWEEN...AND (the AND in BETWEEN is not a boolean operator).
+        // Split on AND/OR that appear as whole words outside parens and outside
+        // the spans `lexical::scan` finds. The AND of BETWEEN...AND is not a
+        // boolean operator, so it is skipped.
         let between_kw = self.kw("BETWEEN");
         let mut conditions = Vec::new();
         let mut current = String::new();
@@ -1192,75 +1191,12 @@ impl<'a> Formatter<'a> {
         while i < len {
             let ch = chars[i];
 
-            // Single-quoted string: 'text' with '' as escape.
-            if ch == '\'' {
-                buf.push(ch);
-                i += 1;
-                while i < len {
-                    let c = chars[i];
-                    buf.push(c);
-                    i += 1;
-                    if c == '\'' {
-                        if i < len && chars[i] == '\'' {
-                            buf.push('\'');
-                            i += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                }
+            // Constants, quoted identifiers and comments hold no condition
+            // boundary: copy them whole.
+            if let Some((_, end)) = lexical::scan(&chars, i) {
+                buf.extend(&chars[i..end]);
+                i = end;
                 continue;
-            }
-
-            // Double-quoted identifier: "name".
-            if ch == '"' {
-                buf.push(ch);
-                i += 1;
-                while i < len {
-                    let c = chars[i];
-                    buf.push(c);
-                    i += 1;
-                    if c == '"' {
-                        if i < len && chars[i] == '"' {
-                            buf.push('"');
-                            i += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                }
-                continue;
-            }
-
-            // Dollar-quoted string: $$...$$ or $tag$...$tag$.
-            if ch == '$' {
-                let tag_start = i;
-                let mut tag_end = i + 1;
-                while tag_end < len
-                    && (chars[tag_end].is_ascii_alphanumeric() || chars[tag_end] == '_')
-                {
-                    tag_end += 1;
-                }
-                if tag_end < len && chars[tag_end] == '$' {
-                    let tag: String = chars[tag_start..=tag_end].iter().collect();
-                    buf.push_str(&tag);
-                    i = tag_end + 1;
-                    // Scan for closing tag.
-                    while i < len {
-                        if chars[i] == '$' {
-                            let remaining: String = chars[i..].iter().collect();
-                            if remaining.starts_with(&tag) {
-                                buf.push_str(&tag);
-                                i += tag.len();
-                                break;
-                            }
-                        }
-                        buf.push(chars[i]);
-                        i += 1;
-                    }
-                    continue;
-                }
-                // Not a dollar-quote; fall through.
             }
 
             buf.push(ch);

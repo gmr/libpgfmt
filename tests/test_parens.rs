@@ -127,3 +127,88 @@ fn preserve_foreign_col_check_parens_and_idempotent() {
 ) SERVER remote_server;";
     assert_idempotent_and_clean(sql, "CHECK (email_etudiant LIKE '_%@_%._%')");
 }
+
+// A dollar-quoted constant can hold an apostrophe. The CAST-to-:: rewrite must
+// still see the top-level `||` and keep the parens, or only `name` is cast.
+#[test]
+fn cast_wraps_compound_operand_with_dollar_quote() {
+    let sql = "SELECT CAST($$it's$$ || name AS text);";
+    let result = format(sql, Style::River).unwrap();
+    assert!(
+        result.contains("($$it's$$ || name)::TEXT"),
+        "CAST dropped required parens:\n{result}"
+    );
+}
+
+// Quotes inside constants and identifiers must not hide the `)` and `(` that
+// show a CHECK expression is not one parenthesized group.
+#[test]
+fn check_keeps_outer_parens_around_quoted_groups() {
+    for expr in [
+        "($$it's$$ = a) OR (b = $$it's$$)",
+        "(\"(\" > 1) OR (\")\" > 1)",
+        "(a = E'\\'') OR (b = E'\\'')",
+    ] {
+        let sql = format!("CREATE TABLE t (a text CHECK ({expr}));");
+        let result = format(&sql, Style::Aweber).unwrap();
+        assert!(
+            result.contains(&format!("CHECK ({expr})")),
+            "CHECK lost its outer parens:\n{result}"
+        );
+    }
+}
+
+// A \' inside an E'...' constant does not end it, so the AND inside the
+// following constant is not a condition boundary.
+#[test]
+fn where_split_skips_and_after_escape_string() {
+    let sql = "SELECT 1 FROM t WHERE a = E'\\'' AND b = 'p AND q'";
+    let result = format(sql, Style::River).unwrap();
+    assert!(
+        result.contains("'p AND q'") && result.lines().count() == 4,
+        "AND/OR split inside a constant:\n{result}"
+    );
+}
+
+// A split condition is dedented, but the continuation line of a multi-line
+// constant in it is part of the value and must keep its leading spaces.
+// lexical::restore_literals puts back the original spelling of the constant.
+#[test]
+fn where_split_keeps_spaces_in_multiline_constant() {
+    for value in ["'p\n    q'", "'p\nq'", "'p\n q'", "'p\n          q'"] {
+        let sqls = [
+            format!("SELECT 1 FROM t WHERE a = E'\\'' AND b = {value}"),
+            format!("SELECT 1 FROM t WHERE a = 1 AND b = {value} AND c = 2"),
+            format!("SELECT 1 FROM t JOIN u ON t.a = u.a AND t.b = {value}"),
+            format!("UPDATE t SET x = 1 WHERE a = 1 AND b = {value}"),
+        ];
+        for sql in &sqls {
+            for style in [
+                Style::River,
+                Style::Mozilla,
+                Style::Aweber,
+                Style::Dbt,
+                Style::Gitlab,
+                Style::Kickstarter,
+                Style::Mattmc3,
+            ] {
+                let result = format(sql, style).unwrap();
+                assert!(
+                    result.contains(value),
+                    "Constant value changed ({style:?}):\n{sql}\n---\n{result}"
+                );
+            }
+        }
+    }
+}
+
+// A `--` inside a constant is not a line comment, so the semicolon stays on
+// the same line.
+#[test]
+fn passthrough_semicolon_ignores_dashes_in_constant() {
+    let result = format("COMMENT ON TABLE t IS 'a -- b';", Style::River).unwrap();
+    assert!(
+        result.trim_end().ends_with("'a -- b';"),
+        "Semicolon moved to its own line:\n{result}"
+    );
+}
