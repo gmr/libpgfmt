@@ -268,3 +268,15 @@ END;";
     assert_eq!(format_plpgsql(&source, Style::Aweber).unwrap(), body);
     assert_eq!(format_plpgsql(body, Style::Aweber).unwrap(), body);
 }
+
+/// Pairing equal comments took cubic time: this body needed seconds in a
+/// release build, and minutes in a debug build.
+#[test]
+fn many_equal_comments_do_not_take_long() {
+    let pair = "  RETURN 1 -- x\n;\n  PERFORM f(1, -- x\n 2);\n";
+    let body = format!("BEGIN\n{}END;", pair.repeat(800));
+    let start = std::time::Instant::now();
+    let once = format_plpgsql(&body, Style::Aweber).unwrap();
+    assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+    assert_eq!(once.matches("-- x").count(), 1600);
+}

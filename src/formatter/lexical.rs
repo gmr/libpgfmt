@@ -427,26 +427,34 @@ pub(crate) fn restore_comments(source: &str, output: &str) -> Option<String> {
     // comment inside a longer one, or inside a string constant.
     let output_chars: Vec<char> = output.chars().collect();
     let output_tokens = match_tokens(&output_chars);
-    let mut present = comments_in(&output_chars);
+    let source_nth = occurrences(&source_tokens);
+    let output_nth = occurrences(&output_tokens);
     // Equal comments are paired by the token they follow. The rest are paired
     // by text only, because the formatter can rewrite that token.
+    let present = comments_in(&output_chars);
+    let mut by_token: HashMap<_, usize> = HashMap::new();
+    let mut by_text: HashMap<&str, usize> = HashMap::new();
+    for (at, text) in &present {
+        let token = token_before(&output_tokens, &output_nth, *at);
+        *by_token.entry((text.as_str(), token)).or_default() += 1;
+        *by_text.entry(text).or_default() += 1;
+    }
+    let mut take_text = |text: &str| {
+        let left = by_text.get_mut(text).filter(|n| **n > 0);
+        left.map(|n| *n -= 1).is_some()
+    };
     let mut kept = vec![false; comments.len()];
-    for same_token in [true, false] {
-        for ((offset, text), kept) in comments.iter().zip(&mut kept) {
-            if *kept {
-                continue;
-            }
-            let found = present.iter().position(|(at, t)| {
-                t == text
-                    && (!same_token
-                        || token_before(&output_tokens, *at)
-                            == token_before(&source_tokens, *offset))
-            });
-            if let Some(found) = found {
-                present.remove(found);
-                *kept = true;
-            }
+    for ((offset, text), kept) in comments.iter().zip(&mut kept) {
+        let token = token_before(&source_tokens, &source_nth, *offset);
+        if let Some(n) = by_token.get_mut(&(text.as_str(), token))
+            && *n > 0
+        {
+            *n -= 1;
+            *kept = take_text(text);
         }
+    }
+    for ((_, text), kept) in comments.iter().zip(&mut kept) {
+        *kept = *kept || take_text(text);
     }
     let mut leading = Vec::new();
     // The text to insert at each place: a line end, or (`true`) the end of the
@@ -459,9 +467,10 @@ pub(crate) fn restore_comments(source: &str, output: &str) -> Option<String> {
         }
         let (before, after) =
             source_tokens.split_at(source_tokens.partition_point(|t| t.2 <= *offset));
-        let (Some((_, _, source_end)), Some((anchor, nth))) =
-            (before.last(), token_before(&source_tokens, *offset))
-        else {
+        let (Some((_, _, source_end)), Some((anchor, nth))) = (
+            before.last(),
+            token_before(&source_tokens, &source_nth, *offset),
+        ) else {
             leading.push(text.clone());
             continue;
         };
@@ -538,12 +547,28 @@ pub(crate) fn restore_comments(source: &str, output: &str) -> Option<String> {
     Some(out)
 }
 
-/// The token that ends at or before `offset`, and how many times it occurs up
-/// to there.
-fn token_before(tokens: &[(String, usize, usize)], offset: usize) -> Option<(&str, usize)> {
-    let before = &tokens[..tokens.partition_point(|t| t.2 <= offset)];
-    let token = before.last()?.0.as_str();
-    Some((token, before.iter().filter(|t| t.0 == token).count()))
+/// For each token, how many times it occurs up to and including there.
+fn occurrences(tokens: &[(String, usize, usize)]) -> Vec<usize> {
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    tokens
+        .iter()
+        .map(|t| {
+            let count = counts.entry(&t.0).or_default();
+            *count += 1;
+            *count
+        })
+        .collect()
+}
+
+/// The token that ends at or before `offset`, and its number in `nth`, the
+/// [`occurrences`] of `tokens`.
+fn token_before<'t>(
+    tokens: &'t [(String, usize, usize)],
+    nth: &[usize],
+    offset: usize,
+) -> Option<(&'t str, usize)> {
+    let last = tokens.partition_point(|t| t.2 <= offset).checked_sub(1)?;
+    Some((&tokens[last].0, nth[last]))
 }
 
 /// The index of the newline directly before the next line that is not blank,
