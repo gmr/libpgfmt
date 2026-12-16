@@ -171,6 +171,17 @@ impl<'a> Formatter<'a> {
                     if !expr.is_empty() {
                         parts.push(expr.to_string());
                     }
+                    // RETURN QUERY EXECUTE ... USING expr, ...
+                    if child.has_child("kw_using") {
+                        let args: Vec<_> = child
+                            .named_children_vec()
+                            .into_iter()
+                            .filter(|c| c.kind() == "sql_expression")
+                            .skip(1)
+                            .map(|c| self.text(c).trim())
+                            .collect();
+                        parts.push(format!("{} {}", self.kw("USING"), args.join(", ")));
+                    }
                     lines.push(format!("{indent}{};", parts.join(" ")));
                 }
                 "stmt_raise" => self.format_stmt_raise(child, indent_level, lines),
@@ -283,9 +294,30 @@ impl<'a> Formatter<'a> {
         }
     }
 
+    /// The `<<label>>` of a loop, which EXIT, CONTINUE and END LOOP name.
+    fn format_loop_label(&self, node: Node<'a>, indent: &str, lines: &mut Vec<String>) {
+        if let Some(label) = node.find_child("loop_label") {
+            lines.push(format!("{indent}{}", self.text(label).trim()));
+        }
+    }
+
+    /// The statements of a loop and its `END LOOP [label];`.
+    fn format_loop_body(&self, node: Node<'a>, indent_level: usize, lines: &mut Vec<String>) {
+        let indent = "  ".repeat(indent_level);
+        let body = node.find_child("loop_body");
+        if let Some(proc) = body.and_then(|b| b.find_child("proc_sect")) {
+            self.format_proc_sect(proc, indent_level + 1, lines);
+        }
+        let label = body
+            .and_then(|b| b.find_child("any_identifier"))
+            .map(|n| format!(" {}", self.text(n).trim()))
+            .unwrap_or_default();
+        lines.push(format!("{indent}{}{label};", self.kw_pair("END", "LOOP")));
+    }
+
     fn format_stmt_loop(&self, node: Node<'a>, indent_level: usize, lines: &mut Vec<String>) {
         let indent = "  ".repeat(indent_level);
-        let inner_indent_level = indent_level + 1;
+        self.format_loop_label(node, &indent, lines);
 
         // WHILE condition or just LOOP.
         if node.kind() == "stmt_while" {
@@ -302,18 +334,12 @@ impl<'a> Formatter<'a> {
             lines.push(format!("{indent}{}", self.kw("LOOP")));
         }
 
-        if let Some(body) = node.find_child("loop_body")
-            && let Some(proc) = body.find_child("proc_sect")
-        {
-            self.format_proc_sect(proc, inner_indent_level, lines);
-        }
-
-        lines.push(format!("{indent}{} {};", self.kw("END"), self.kw("LOOP")));
+        self.format_loop_body(node, indent_level, lines);
     }
 
     fn format_stmt_for(&self, node: Node<'a>, indent_level: usize, lines: &mut Vec<String>) {
         let indent = "  ".repeat(indent_level);
-        let inner_indent_level = indent_level + 1;
+        self.format_loop_label(node, &indent, lines);
 
         let var = node
             .find_child("for_variable")
@@ -347,13 +373,7 @@ impl<'a> Formatter<'a> {
             "{indent}{for_kw} {var} {in_kw} {in_clause} {loop_kw}"
         ));
 
-        if let Some(body) = node.find_child("loop_body")
-            && let Some(proc) = body.find_child("proc_sect")
-        {
-            self.format_proc_sect(proc, inner_indent_level, lines);
-        }
-
-        lines.push(format!("{indent}{} {};", self.kw("END"), self.kw("LOOP")));
+        self.format_loop_body(node, indent_level, lines);
     }
 
     fn format_stmt_foreach(&self, node: Node<'a>, indent_level: usize, lines: &mut Vec<String>) {
@@ -389,11 +409,11 @@ impl<'a> Formatter<'a> {
                 if let Some(proc) = child.find_child("proc_sect") {
                     self.format_proc_sect(proc, inner_indent_level + 1, lines);
                 }
-            } else if child.kind() == "else_clause" {
+            } else if child.kind() == "kw_else" {
                 lines.push(format!("{inner_indent}{}", self.kw("ELSE")));
-                if let Some(proc) = child.find_child("proc_sect") {
-                    self.format_proc_sect(proc, inner_indent_level + 1, lines);
-                }
+            } else if child.kind() == "proc_sect" {
+                // The ELSE branch: unlike IF, CASE has no `else_clause` node.
+                self.format_proc_sect(child, inner_indent_level + 1, lines);
             }
         }
 
@@ -413,8 +433,13 @@ impl<'a> Formatter<'a> {
                         let level = self.text(child).trim();
                         parts.push(self.kw(level));
                     }
-                    "string_literal" => {
-                        parts.push(self.text(child).to_string());
+                    // A format string, a condition name, or SQLSTATE and its
+                    // code.
+                    "string_literal" | "any_identifier" => {
+                        parts.push(self.text(child).trim().to_string());
+                    }
+                    "kw_sqlstate" => {
+                        parts.push(self.kw("SQLSTATE"));
                     }
                     "sql_expression" => {
                         parts.push(self.text(child).trim().to_string());

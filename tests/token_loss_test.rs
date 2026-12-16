@@ -483,3 +483,46 @@ fn plpgsql_formatting_keeps_content_reparses_and_is_a_fixed_point() {
         failures.join("\n")
     );
 }
+
+/// Statements that the documentation bodies do not use. Each one lost a part
+/// of its code at some time, or is close to one that did.
+const PLPGSQL_STATEMENTS: &[&str] = &[
+    "<<l>> LOOP EXIT l WHEN a > 1; CONTINUE l; END LOOP l;",
+    "<<l>> WHILE a LOOP NULL; END LOOP l;",
+    "<<l>> FOR i IN REVERSE 10..1 BY 2 LOOP NULL; END LOOP l;",
+    "<<l>> FOREACH x SLICE 1 IN ARRAY y LOOP NULL; END LOOP l;",
+    "FOR r IN EXECUTE 'x' USING a, b LOOP NULL; END LOOP;",
+    "FOR r IN c(1, k := 2) LOOP NULL; END LOOP;",
+    "CASE x WHEN 1, 2 THEN NULL; ELSE y := 1; z := 2; END CASE;",
+    "CASE WHEN a THEN NULL; ELSE CASE y WHEN 1 THEN NULL; ELSE z := 1; END CASE; END CASE;",
+    "CASE x WHEN 1 THEN NULL; ELSE END CASE;",
+    "RETURN QUERY EXECUTE 'x' USING a, b;",
+    "RAISE division_by_zero;",
+    "RAISE SQLSTATE '22012';",
+    "RAISE WARNING unique_violation USING MESSAGE = 'm', HINT = 'h';",
+    "RAISE NOTICE 'x % %', a, b;",
+    "GET STACKED DIAGNOSTICS a = MESSAGE_TEXT, b = PG_EXCEPTION_DETAIL;",
+    "EXECUTE 'x' INTO STRICT a USING b;",
+    "OPEN c NO SCROLL FOR EXECUTE 'x' USING a;",
+    "<<b>> DECLARE q int; BEGIN NULL; EXCEPTION WHEN a OR SQLSTATE '1' THEN RAISE; END b;",
+];
+
+/// #91: no PL/pgSQL statement loses code. CASE lost its ELSE branch, loops lost
+/// their labels, RETURN QUERY EXECUTE lost USING, and RAISE lost a condition
+/// name or SQLSTATE.
+#[test]
+fn plpgsql_statements_keep_their_code() {
+    for statement in PLPGSQL_STATEMENTS {
+        let body = format!("BEGIN\n{statement}\nEND;");
+        for &style in Style::ALL {
+            let once = format_plpgsql(&body, style).unwrap_or_else(|e| panic!("{statement}: {e}"));
+            // Compared whole, not as a multiset of tokens: the order counts.
+            assert_eq!(tokens(&once), tokens(&body), "{style}:\n{once}");
+            assert_eq!(
+                format_plpgsql(&once, style).as_ref(),
+                Ok(&once),
+                "{style}: {statement}"
+            );
+        }
+    }
+}
