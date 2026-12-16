@@ -51,6 +51,19 @@ impl<'a> Formatter<'a> {
         lines.join("\n")
     }
 
+    /// The text of an expression without the comments after it. Those would
+    /// comment out whatever the caller writes on the same line, and
+    /// `Formatter::restore_comments` puts them back.
+    fn expr_text(&self, node: Node<'a>) -> &'a str {
+        lexical::trim_comments_end(self.text(node))
+    }
+
+    /// The text of the first embedded expression in `node`, or nothing.
+    fn child_expr(&self, node: Node<'a>) -> &'a str {
+        node.find_child("sql_expression")
+            .map_or("", |n| self.expr_text(n))
+    }
+
     fn format_decl_sect(&self, node: Node<'a>, indent_level: usize, lines: &mut Vec<String>) {
         let mut cursor = node.walk();
         for child in node.named_children(&mut cursor) {
@@ -72,6 +85,7 @@ impl<'a> Formatter<'a> {
             if decl.has_child("kw_alias") {
                 let target = decl
                     .named_children(&mut decl.walk())
+                    .filter(|c| !c.is_extra())
                     .last()
                     .map(|n| self.text(n).trim().to_string())
                     .unwrap_or_default();
@@ -126,7 +140,7 @@ impl<'a> Formatter<'a> {
 
             // Default value.
             if let Some(defval) = decl.find_child("decl_defval") {
-                let def_text = self.text(defval).trim().to_string();
+                let def_text = self.expr_text(defval).to_string();
                 parts.push(def_text);
             }
 
@@ -164,12 +178,20 @@ impl<'a> Formatter<'a> {
                             parts.push(self.kw("EXECUTE"));
                         }
                     }
-                    let expr = child
-                        .find_child("sql_expression")
-                        .map(|n| self.text(n).trim())
-                        .unwrap_or("");
+                    let expr = self.child_expr(child);
                     if !expr.is_empty() {
                         parts.push(expr.to_string());
+                    }
+                    // RETURN QUERY EXECUTE ... USING expr, ...
+                    if child.has_child("kw_using") {
+                        let args: Vec<_> = child
+                            .named_children_vec()
+                            .into_iter()
+                            .filter(|c| c.kind() == "sql_expression")
+                            .skip(1)
+                            .map(|c| self.expr_text(c))
+                            .collect();
+                        parts.push(format!("{} {}", self.kw("USING"), args.join(", ")));
                     }
                     lines.push(format!("{indent}{};", parts.join(" ")));
                 }
@@ -217,17 +239,13 @@ impl<'a> Formatter<'a> {
                 "kw_if" => {
                     if i == 0 {
                         // Opening IF.
-                        let cond = children
-                            .get(i + 1)
-                            .filter(|c| c.kind() == "sql_expression")
-                            .map(|c| self.text(*c).trim())
-                            .unwrap_or("");
+                        let cond = self.child_expr(node);
                         lines.push(format!(
                             "{indent}{} {cond} {}",
                             self.kw("IF"),
                             self.kw("THEN")
                         ));
-                        i += 3; // skip cond and THEN
+                        i += 1;
                     } else {
                         i += 1; // closing IF (END IF)
                     }
@@ -268,10 +286,7 @@ impl<'a> Formatter<'a> {
         let indent = "  ".repeat(indent_level);
         let inner_indent_level = indent_level + 1;
 
-        let cond = node
-            .find_child("sql_expression")
-            .map(|n| self.text(n).trim())
-            .unwrap_or("");
+        let cond = self.child_expr(node);
         lines.push(format!(
             "{indent}{} {cond} {}",
             self.kw("ELSIF"),
@@ -283,16 +298,34 @@ impl<'a> Formatter<'a> {
         }
     }
 
+    /// The `<<label>>` of a loop, which EXIT, CONTINUE and END LOOP name.
+    fn format_loop_label(&self, node: Node<'a>, indent: &str, lines: &mut Vec<String>) {
+        if let Some(label) = node.find_child("loop_label") {
+            lines.push(format!("{indent}{}", self.text(label).trim()));
+        }
+    }
+
+    /// The statements of a loop and its `END LOOP [label];`.
+    fn format_loop_body(&self, node: Node<'a>, indent_level: usize, lines: &mut Vec<String>) {
+        let indent = "  ".repeat(indent_level);
+        let body = node.find_child("loop_body");
+        if let Some(proc) = body.and_then(|b| b.find_child("proc_sect")) {
+            self.format_proc_sect(proc, indent_level + 1, lines);
+        }
+        let label = body
+            .and_then(|b| b.find_child("any_identifier"))
+            .map(|n| format!(" {}", self.text(n).trim()))
+            .unwrap_or_default();
+        lines.push(format!("{indent}{}{label};", self.kw_pair("END", "LOOP")));
+    }
+
     fn format_stmt_loop(&self, node: Node<'a>, indent_level: usize, lines: &mut Vec<String>) {
         let indent = "  ".repeat(indent_level);
-        let inner_indent_level = indent_level + 1;
+        self.format_loop_label(node, &indent, lines);
 
         // WHILE condition or just LOOP.
         if node.kind() == "stmt_while" {
-            let cond = node
-                .find_child("sql_expression")
-                .map(|n| self.text(n).trim())
-                .unwrap_or("");
+            let cond = self.child_expr(node);
             lines.push(format!(
                 "{indent}{} {cond} {}",
                 self.kw("WHILE"),
@@ -302,18 +335,12 @@ impl<'a> Formatter<'a> {
             lines.push(format!("{indent}{}", self.kw("LOOP")));
         }
 
-        if let Some(body) = node.find_child("loop_body")
-            && let Some(proc) = body.find_child("proc_sect")
-        {
-            self.format_proc_sect(proc, inner_indent_level, lines);
-        }
-
-        lines.push(format!("{indent}{} {};", self.kw("END"), self.kw("LOOP")));
+        self.format_loop_body(node, indent_level, lines);
     }
 
     fn format_stmt_for(&self, node: Node<'a>, indent_level: usize, lines: &mut Vec<String>) {
         let indent = "  ".repeat(indent_level);
-        let inner_indent_level = indent_level + 1;
+        self.format_loop_label(node, &indent, lines);
 
         let var = node
             .find_child("for_variable")
@@ -332,11 +359,11 @@ impl<'a> Formatter<'a> {
                     "for_integer_range" | "for_query" | "for_cursor" | "for_dynamic"
                 )
             })
-            .map(|variant| match variant.find_child("kw_loop") {
-                Some(loop_kw) => self.source[variant.start_byte()..loop_kw.start_byte()]
-                    .trim()
-                    .to_string(),
-                None => self.text(variant).trim().to_string(),
+            .map(|variant| {
+                let end = variant
+                    .find_child("kw_loop")
+                    .map_or(variant.end_byte(), |k| k.start_byte());
+                lexical::trim_comments_end(&self.source[variant.start_byte()..end])
             })
             .unwrap_or_default();
 
@@ -347,13 +374,7 @@ impl<'a> Formatter<'a> {
             "{indent}{for_kw} {var} {in_kw} {in_clause} {loop_kw}"
         ));
 
-        if let Some(body) = node.find_child("loop_body")
-            && let Some(proc) = body.find_child("proc_sect")
-        {
-            self.format_proc_sect(proc, inner_indent_level, lines);
-        }
-
-        lines.push(format!("{indent}{} {};", self.kw("END"), self.kw("LOOP")));
+        self.format_loop_body(node, indent_level, lines);
     }
 
     fn format_stmt_foreach(&self, node: Node<'a>, indent_level: usize, lines: &mut Vec<String>) {
@@ -368,19 +389,13 @@ impl<'a> Formatter<'a> {
         let inner_indent_level = indent_level + 1;
         let inner_indent = "  ".repeat(inner_indent_level);
 
-        let expr = node
-            .find_child("sql_expression")
-            .map(|n| self.text(n).trim())
-            .unwrap_or("");
+        let expr = self.child_expr(node);
         lines.push(format!("{indent}{} {expr}", self.kw("CASE")));
 
         let mut cursor = node.walk();
         for child in node.named_children(&mut cursor) {
             if child.kind() == "case_when" {
-                let when_expr = child
-                    .find_child("sql_expression")
-                    .map(|n| self.text(n).trim())
-                    .unwrap_or("");
+                let when_expr = self.child_expr(child);
                 lines.push(format!(
                     "{inner_indent}{} {when_expr} {}",
                     self.kw("WHEN"),
@@ -389,11 +404,11 @@ impl<'a> Formatter<'a> {
                 if let Some(proc) = child.find_child("proc_sect") {
                     self.format_proc_sect(proc, inner_indent_level + 1, lines);
                 }
-            } else if child.kind() == "else_clause" {
+            } else if child.kind() == "kw_else" {
                 lines.push(format!("{inner_indent}{}", self.kw("ELSE")));
-                if let Some(proc) = child.find_child("proc_sect") {
-                    self.format_proc_sect(proc, inner_indent_level + 1, lines);
-                }
+            } else if child.kind() == "proc_sect" {
+                // The ELSE branch: unlike IF, CASE has no `else_clause` node.
+                self.format_proc_sect(child, inner_indent_level + 1, lines);
             }
         }
 
@@ -413,11 +428,16 @@ impl<'a> Formatter<'a> {
                         let level = self.text(child).trim();
                         parts.push(self.kw(level));
                     }
-                    "string_literal" => {
-                        parts.push(self.text(child).to_string());
+                    // A format string, a condition name, or SQLSTATE and its
+                    // code.
+                    "string_literal" | "any_identifier" => {
+                        parts.push(self.text(child).trim().to_string());
+                    }
+                    "kw_sqlstate" => {
+                        parts.push(self.kw("SQLSTATE"));
                     }
                     "sql_expression" => {
-                        parts.push(self.text(child).trim().to_string());
+                        parts.push(self.expr_text(child).to_string());
                     }
                     "kw_using" => {
                         parts.push(self.kw("USING"));
@@ -450,7 +470,7 @@ impl<'a> Formatter<'a> {
             if c.kind().starts_with("kw_") {
                 opt_kw = self.kw(self.text(c).trim());
             } else if c.kind() == "sql_expression" {
-                opt_expr = self.text(c).trim().to_string();
+                opt_expr = self.expr_text(c).to_string();
             }
         }
         format!("{opt_kw} = {opt_expr}")
@@ -466,7 +486,7 @@ impl<'a> Formatter<'a> {
                 continue;
             }
             if let Some(conds) = child.find_child("proc_conditions") {
-                let cond_text = self.text(conds).trim();
+                let cond_text = self.expr_text(conds);
                 lines.push(format!(
                     "{indent}{} {cond_text} {}",
                     self.kw("WHEN"),

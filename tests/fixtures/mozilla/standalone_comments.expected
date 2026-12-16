@@ -1,0 +1,20 @@
+CREATE TABLE t (
+    -- header
+    -- the name
+    name TEXT, -- trailing
+    -- the key
+    id INTEGER PRIMARY KEY
+    -- old_column int
+);
+
+SELECT
+    a,
+    -- the b
+    b -- trailing
+-- source
+FROM t
+-- filter
+WHERE
+    a = 1
+    -- and more
+    AND b = 2;

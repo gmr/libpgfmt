@@ -255,23 +255,7 @@ impl<'a> Formatter<'a> {
     /// losing the comment. See [`lexical::restore_comments`].
     fn restore_comments(&self, stmt: Node<'a>, formatted: String) -> String {
         let source = self.text(stmt);
-        let mut comments = Vec::new();
-        let mut stack = vec![stmt];
-        while let Some(node) = stack.pop() {
-            if node.kind() == "comment" {
-                let offset = source[..node.start_byte() - stmt.start_byte()]
-                    .chars()
-                    .count();
-                comments.push((offset, self.text(node).trim_end().to_string()));
-            }
-            let mut cursor = node.walk();
-            stack.extend(node.children(&mut cursor));
-        }
-        if comments.is_empty() {
-            return formatted;
-        }
-        comments.sort_by_key(|(offset, _)| *offset);
-        if let Some(restored) = lexical::restore_comments(source, &comments, &formatted) {
+        if let Some(restored) = lexical::restore_comments(source, &formatted) {
             return restored;
         }
         let mut verbatim = lexical::collapse_whitespace(source);
@@ -304,9 +288,13 @@ impl<'a> Formatter<'a> {
             }
             lines.push(body);
             let body = lexical::restore_literals(self.text(root), &lines.join("\n"));
-            return Ok(self.restore_comments(root, body));
+            // A renderer that does not know a node drops its code without an
+            // error. Never return such a body: keep it as written.
+            if lexical::same_plpgsql_code(self.text(root), &body) {
+                return Ok(self.restore_comments(root, body));
+            }
         }
-        // Fallback: return normalized source.
+        // Fallback: the source as written.
         Ok(root.text(self.source).to_string())
     }
 

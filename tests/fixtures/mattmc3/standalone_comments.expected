@@ -1,0 +1,18 @@
+create table t (
+    -- header
+    -- the name
+    name text, -- trailing
+    -- the key
+    id   integer primary key
+    -- old_column int
+);
+
+select a
+     -- the b
+     , b -- trailing
+  -- source
+  from t
+ -- filter
+ where a = 1
+   -- and more
+   and b = 2;

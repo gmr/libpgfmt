@@ -741,9 +741,9 @@ impl<'a> Formatter<'a> {
             let indent = self.config.indent;
 
             // Comments interspersed with the columns/constraints are associated
-            // with the element they trail so they render as end-of-line
-            // comments instead of bogus columns.
-            let (leading_comments, grouped) = self.collect_table_elements(node, elem_list);
+            // with the element they describe instead of becoming bogus columns.
+            let (leading_comments, grouped, tail_comments) =
+                self.collect_table_elements(node, elem_list);
             for c in &leading_comments {
                 lines.push(format!("{indent}{c}"));
             }
@@ -754,22 +754,23 @@ impl<'a> Formatter<'a> {
                 // Each element keeps its source text, so that its literals can
                 // be restored before the reordering below: see
                 // lexical::restore_literals.
-                let mut pk_elements: Vec<(String, Vec<String>, &str)> = Vec::new();
-                let mut col_elements: Vec<(String, String, String, Vec<String>, &str)> = Vec::new();
-                let mut constraint_elements: Vec<(Option<String>, String, Vec<String>, &str)> =
+                let mut pk_elements: Vec<(String, ElementComments, &str)> = Vec::new();
+                let mut col_elements: Vec<(String, String, String, ElementComments, &str)> =
+                    Vec::new();
+                let mut constraint_elements: Vec<(Option<String>, String, ElementComments, &str)> =
                     Vec::new();
 
-                for (elem_node, comments) in &grouped {
-                    let src = self.text(*elem_node);
-                    match self.classify_table_element(*elem_node) {
+                for (elem_node, comments) in grouped {
+                    let src = self.text(elem_node);
+                    match self.classify_table_element(elem_node) {
                         TableElementKind::PrimaryKey(text) => {
-                            pk_elements.push((text, comments.clone(), src));
+                            pk_elements.push((text, comments, src));
                         }
                         TableElementKind::Column(name, typename, constraints) => {
-                            col_elements.push((name, typename, constraints, comments.clone(), src));
+                            col_elements.push((name, typename, constraints, comments, src));
                         }
                         TableElementKind::Constraint(name, body) => {
-                            constraint_elements.push((name, body, comments.clone(), src));
+                            constraint_elements.push((name, body, comments, src));
                         }
                     }
                 }
@@ -786,28 +787,28 @@ impl<'a> Formatter<'a> {
                     .max()
                     .unwrap_or(0);
 
-                // Build ordered list of (rendered item, trailing comments):
+                // Build ordered list of (rendered item, comments):
                 // PKs first, then columns, then constraints.
-                let mut all_items: Vec<(String, Vec<String>, &str)> = Vec::new();
-                for (pk, comments, src) in &pk_elements {
-                    all_items.push((pk.clone(), comments.clone(), src));
+                let mut all_items: Vec<(String, ElementComments, &str)> = Vec::new();
+                for (pk, comments, src) in pk_elements {
+                    all_items.push((pk, comments, src));
                 }
-                for (name, typename, constraints, comments, src) in &col_elements {
+                for (name, typename, constraints, comments, src) in col_elements {
                     all_items.push((
                         render_aligned_column(
-                            name,
-                            typename,
-                            constraints,
+                            &name,
+                            &typename,
+                            &constraints,
                             max_name_len,
                             max_type_len,
                         ),
-                        comments.clone(),
+                        comments,
                         src,
                     ));
                 }
                 // Table constraints: CONSTRAINT name on one line,
                 // CHECK(...) on the next, both aligned with the type column.
-                for (name, body, comments, src) in &constraint_elements {
+                for (name, body, comments, src) in constraint_elements {
                     let constraint_padding = " ".repeat(max_name_len + 1);
                     if let Some(cname) = name {
                         all_items.push((
@@ -815,68 +816,35 @@ impl<'a> Formatter<'a> {
                                 "{constraint_padding}{} {cname}\n{constraint_padding}{body}",
                                 self.kw("CONSTRAINT")
                             ),
-                            comments.clone(),
+                            comments,
                             src,
                         ));
                     } else {
-                        all_items.push((
-                            format!("{constraint_padding}{body}"),
-                            comments.clone(),
-                            src,
-                        ));
+                        all_items.push((format!("{constraint_padding}{body}"), comments, src));
                     }
                 }
 
                 // Render each item to its physical line(s), with the trailing
                 // comma on the last line (constraints span two lines).
-                let mut rendered: Vec<(Vec<String>, Vec<String>)> = Vec::new();
+                let mut rendered: Vec<(String, ElementComments)> = Vec::new();
                 let total = all_items.len();
-                for (i, (item, comments, src)) in all_items.iter().enumerate() {
+                for (i, (item, comments, src)) in all_items.into_iter().enumerate() {
                     let comma = if i < total - 1 { "," } else { "" };
-                    let mut phys: Vec<String> = Vec::new();
-                    if item.contains('\n') {
-                        let item_lines: Vec<&str> = item.lines().collect();
-                        for (j, line) in item_lines.iter().enumerate() {
-                            if j == item_lines.len() - 1 {
-                                phys.push(format!("{indent}{line}{comma}"));
-                            } else {
-                                phys.push(format!("{indent}{line}"));
-                            }
-                        }
-                    } else {
-                        phys.push(format!("{indent}{item}{comma}"));
-                    }
-                    let phys = lexical::restore_literals(src, &phys.join("\n"))
-                        .split('\n')
-                        .map(String::from)
-                        .collect();
-                    rendered.push((phys, comments.clone()));
+                    let text = item
+                        .lines()
+                        .map(|line| format!("{indent}{line}"))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let text = lexical::restore_literals(src, &format!("{text}{comma}"));
+                    rendered.push((text, comments));
                 }
 
-                // Align trailing comments to a common column so they line up
-                // with the rest of the river-style layout.
-                let comment_col = rendered
-                    .iter()
-                    .filter(|(_, c)| !c.is_empty())
-                    .filter_map(|(phys, _)| phys.last().map(|l| l.len()))
-                    .max()
-                    .unwrap_or(0);
-                for (phys, comments) in &rendered {
-                    let last = phys.len() - 1;
-                    for (j, line) in phys.iter().enumerate() {
-                        if j == last && !comments.is_empty() {
-                            let pad = " ".repeat(comment_col.saturating_sub(line.len()));
-                            lines.push(format!("{line}{pad} {}", comments[0]));
-                            for extra in &comments[1..] {
-                                lines.push(format!("{indent}{extra}"));
-                            }
-                        } else {
-                            lines.push(line.clone());
-                        }
-                    }
-                }
+                push_aligned_elements(&mut lines, &rendered, indent);
             } else {
-                lines.extend(self.render_grouped_elements_left_aligned(&grouped, indent));
+                self.render_grouped_elements_left_aligned(&grouped, indent, &mut lines);
+            }
+            for c in &tail_comments {
+                lines.push(format!("{indent}{c}"));
             }
         }
 
@@ -968,78 +936,63 @@ impl<'a> Formatter<'a> {
         lines.join("\n")
     }
 
-    /// Split a flattened `TableElementList` into real elements, each paired
-    /// with the trailing `-- ...` comments that follow it, plus any comments
-    /// that precede the first element. Comments parse as sibling nodes inside
-    /// the list (after an element's comma); associating each with the element
-    /// it trails lets us re-emit it as an end-of-line comment rather than
-    /// treating it as a bogus column.
-    fn group_table_elements(
-        &self,
-        elements: &[Node<'a>],
-    ) -> (Vec<String>, Vec<(Node<'a>, Vec<String>)>) {
-        let mut leading: Vec<String> = Vec::new();
-        let mut grouped: Vec<(Node<'a>, Vec<String>)> = Vec::new();
-        for &e in elements {
-            if e.kind() == "comment" {
-                let text = self.text(e).trim_end().to_string();
-                match grouped.last_mut() {
-                    Some((_, comments)) => comments.push(text),
-                    None => leading.push(text),
-                }
-            } else {
-                grouped.push((e, Vec::new()));
-            }
-        }
-        (leading, grouped)
-    }
-
-    /// Collect the comments belonging to a table element list, shared by
-    /// CREATE TABLE and CREATE FOREIGN TABLE. Returns the leading comments
-    /// (rendered before the first element, in source order) and each element
-    /// paired with the trailing `-- ...` comments that follow it.
+    /// Collect the elements of a table element list with their comments, shared
+    /// by CREATE TABLE and CREATE FOREIGN TABLE. Returns the comments of the
+    /// header line, each element with its own comments, and the comments on
+    /// lines of their own after the last element.
+    ///
+    /// A comment on the line where an element ends belongs to that element. One
+    /// on a later line describes the element below it.
     ///
     /// Comments interspersed within the list parse as siblings of the
-    /// elements; a comment after the last element parses as a direct child of
-    /// the statement node, between the list and the closing paren. Comments
-    /// after the closing paren are put back by `Formatter::restore_comments`.
+    /// elements; a comment before the first or after the last element parses as
+    /// a direct child of the statement node. Comments after the closing paren
+    /// are put back by `Formatter::restore_comments`.
     fn collect_table_elements(
         &self,
         node: Node<'a>,
         elem_list: Node<'a>,
-    ) -> (Vec<String>, Vec<(Node<'a>, Vec<String>)>) {
-        let raw = flatten_list_keeping_comments(elem_list, elem_list.kind());
-        let (group_leading, mut grouped) = self.group_table_elements(&raw);
-        let list_start = elem_list.start_byte();
-        let close_paren = {
-            let mut paren_cursor = node.walk();
-            node.children(&mut paren_cursor)
-                .find(|c| c.kind() == ")")
-                .map(|c| c.start_byte())
-                .unwrap_or_else(|| node.end_byte())
-        };
-        // Comments that precede the list are kept ahead of comments inside the
-        // list so leading comments render in source order.
-        let mut before_list: Vec<String> = Vec::new();
-        let mut cursor = node.walk();
-        for child in node.named_children(&mut cursor) {
-            if child.kind() != "comment" {
+    ) -> (Vec<String>, Vec<(Node<'a>, ElementComments)>, Vec<String>) {
+        // A typed or partition table has its parentheses in the list's parent.
+        let mut children: Vec<Node<'a>> = Vec::new();
+        for parent in std::iter::once(node).chain(elem_list.parent().filter(|p| *p != node)) {
+            children.extend(parent.children(&mut parent.walk()));
+        }
+        let paren = |kind| children.iter().find(|c| c.kind() == kind);
+        let close_paren = paren(")").map_or(node.end_byte(), |c| c.start_byte());
+        let mut items = flatten_list_keeping_comments(elem_list, elem_list.kind());
+        items.extend(
+            children
+                .iter()
+                .filter(|c| c.kind() == "comment" && c.start_byte() < close_paren),
+        );
+        items.sort_by_key(|c| c.start_byte());
+
+        let mut header = Vec::new();
+        let mut grouped: Vec<(Node<'a>, ElementComments)> = Vec::new();
+        let mut above = Vec::new();
+        let mut row = paren("(").unwrap_or(&node).start_position().row;
+        for item in items {
+            if item.kind() != "comment" {
+                row = item.end_position().row;
+                let comments = ElementComments {
+                    above: std::mem::take(&mut above),
+                    trailing: String::new(),
+                };
+                grouped.push((item, comments));
                 continue;
             }
-            let text = self.text(child).trim_end().to_string();
-            if child.start_byte() < list_start {
-                before_list.push(text);
-            } else if child.start_byte() < close_paren {
-                match grouped.last_mut() {
-                    Some((_, comments)) => comments.push(text),
-                    None => before_list.push(text),
-                }
+            let text = self.text(item).trim_end();
+            if item.start_position().row > row {
+                above.push(text.to_string());
+            } else if let Some((_, comments)) = grouped.last_mut() {
+                comments.trailing.push(' ');
+                comments.trailing.push_str(text);
+            } else {
+                header.push(text.to_string());
             }
-            // Comments after the closing paren are put back later.
         }
-        let mut leading = before_list;
-        leading.extend(group_leading);
-        (leading, grouped)
+        (header, grouped, above)
     }
 
     /// Render grouped table elements in left-aligned (non-river) style,
@@ -1047,25 +1000,16 @@ impl<'a> Formatter<'a> {
     /// `format_create_table_stmt` and `format_create_foreign_table_stmt`.
     fn render_grouped_elements_left_aligned(
         &self,
-        grouped: &[(Node<'a>, Vec<String>)],
+        grouped: &[(Node<'a>, ElementComments)],
         indent: &str,
-    ) -> Vec<String> {
-        let mut lines = Vec::new();
-        let total = grouped.len();
+        lines: &mut Vec<String>,
+    ) {
         for (i, (elem_node, comments)) in grouped.iter().enumerate() {
             let elem = self.format_table_element(*elem_node);
-            let comma = if i < total - 1 { "," } else { "" };
-            let line = format!("{indent}{elem}{comma}");
-            if let Some((first, rest)) = comments.split_first() {
-                lines.push(format!("{line} {first}"));
-                for extra in rest {
-                    lines.push(format!("{indent}{extra}"));
-                }
-            } else {
-                lines.push(line);
-            }
+            let comma = if i < grouped.len() - 1 { "," } else { "" };
+            lines.extend(comments.above.iter().map(|c| format!("{indent}{c}")));
+            lines.push(format!("{indent}{elem}{comma}{}", comments.trailing));
         }
-        lines
     }
 
     /// Classify a table element for river-style CREATE TABLE formatting.
@@ -1776,10 +1720,10 @@ impl<'a> Formatter<'a> {
         if let Some(elem_list) = elem_list {
             let indent = self.config.indent;
 
-            // Inline comments trail the element they follow (see
-            // collect_table_elements); render them as end-of-line comments
-            // rather than treating them as bogus columns.
-            let (leading_comments, grouped) = self.collect_table_elements(node, elem_list);
+            // Comments belong to the element they describe (see
+            // collect_table_elements) rather than becoming bogus columns.
+            let (leading_comments, grouped, tail_comments) =
+                self.collect_table_elements(node, elem_list);
             for c in &leading_comments {
                 lines.push(format!("{indent}{c}"));
             }
@@ -1787,8 +1731,8 @@ impl<'a> Formatter<'a> {
             if self.config.river {
                 // Classify all elements, keeping their original order.
                 let classified: Vec<_> = grouped
-                    .iter()
-                    .map(|(e, comments)| (self.classify_table_element(*e), comments.clone()))
+                    .into_iter()
+                    .map(|(e, comments)| (self.classify_table_element(e), comments))
                     .collect();
 
                 // Compute column-alignment widths from Column elements only.
@@ -1818,15 +1762,15 @@ impl<'a> Formatter<'a> {
                 // Render each element to a single line (foreign-table
                 // constraints render inline), then align trailing comments.
                 let total = classified.len();
-                let mut rendered: Vec<(String, Vec<String>)> = Vec::new();
-                for (i, (elem, comments)) in classified.iter().enumerate() {
+                let mut rendered: Vec<(String, ElementComments)> = Vec::new();
+                for (i, (elem, comments)) in classified.into_iter().enumerate() {
                     let comma = if i < total - 1 { "," } else { "" };
                     let text = match elem {
                         TableElementKind::Column(name, typename, constraints) => {
                             render_aligned_column(
-                                name,
-                                typename,
-                                constraints,
+                                &name,
+                                &typename,
+                                &constraints,
                                 max_name_len,
                                 max_type_len,
                             )
@@ -1837,28 +1781,15 @@ impl<'a> Formatter<'a> {
                         TableElementKind::PrimaryKey(text)
                         | TableElementKind::Constraint(None, text) => text.clone(),
                     };
-                    rendered.push((format!("{indent}{text}{comma}"), comments.clone()));
+                    rendered.push((format!("{indent}{text}{comma}"), comments));
                 }
 
-                let comment_col = rendered
-                    .iter()
-                    .filter(|(_, c)| !c.is_empty())
-                    .map(|(line, _)| line.len())
-                    .max()
-                    .unwrap_or(0);
-                for (line, comments) in &rendered {
-                    if let Some((first, rest)) = comments.split_first() {
-                        let pad = " ".repeat(comment_col.saturating_sub(line.len()));
-                        lines.push(format!("{line}{pad} {first}"));
-                        for extra in rest {
-                            lines.push(format!("{indent}{extra}"));
-                        }
-                    } else {
-                        lines.push(line.clone());
-                    }
-                }
+                push_aligned_elements(&mut lines, &rendered, indent);
             } else {
-                lines.extend(self.render_grouped_elements_left_aligned(&grouped, indent));
+                self.render_grouped_elements_left_aligned(&grouped, indent, &mut lines);
+            }
+            for c in &tail_comments {
+                lines.push(format!("{indent}{c}"));
             }
         }
 
@@ -2068,6 +1999,39 @@ impl<'a> Formatter<'a> {
     }
 
     // format_where_river and format_where_left_aligned are defined in select.rs
+}
+
+/// The comments that belong to one table element.
+struct ElementComments {
+    /// Comments on lines of their own above the element.
+    above: Vec<String>,
+    /// Comments on the element's last line, each with a space before it.
+    trailing: String,
+}
+
+/// Add river-style table elements and their comments to `lines`, with the
+/// trailing comments aligned to a common column.
+fn push_aligned_elements(
+    lines: &mut Vec<String>,
+    rendered: &[(String, ElementComments)],
+    indent: &str,
+) {
+    let width = |text: &str| text.rsplit('\n').next().unwrap_or_default().len();
+    let comment_col = rendered
+        .iter()
+        .filter(|(_, c)| !c.trailing.is_empty())
+        .map(|(text, _)| width(text))
+        .max()
+        .unwrap_or(0);
+    for (text, comments) in rendered {
+        lines.extend(comments.above.iter().map(|c| format!("{indent}{c}")));
+        if comments.trailing.is_empty() {
+            lines.push(text.clone());
+        } else {
+            let pad = " ".repeat(comment_col.saturating_sub(width(text)));
+            lines.push(format!("{text}{pad}{}", comments.trailing));
+        }
+    }
 }
 
 /// Render one river-aligned column: the name padded to `max_name_len`, then the

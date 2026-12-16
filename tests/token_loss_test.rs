@@ -25,7 +25,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use libpgfmt::{format, format_plpgsql, style::Style};
+use libpgfmt::{error::FormatError, format, format_plpgsql, style::Style};
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -482,4 +482,98 @@ fn plpgsql_formatting_keeps_content_reparses_and_is_a_fixed_point() {
         failures.len(),
         failures.join("\n")
     );
+}
+
+/// Statements that the documentation bodies do not use. Each one lost a part
+/// of its code at some time, or is close to one that did.
+const PLPGSQL_STATEMENTS: &[&str] = &[
+    "<<l>> LOOP EXIT l WHEN a > 1; CONTINUE l; END LOOP l;",
+    "<<l>> WHILE a LOOP NULL; END LOOP l;",
+    "<<l>> FOR i IN REVERSE 10..1 BY 2 LOOP NULL; END LOOP l;",
+    "<<l>> FOREACH x SLICE 1 IN ARRAY y LOOP NULL; END LOOP l;",
+    "FOR r IN EXECUTE 'x' USING a, b LOOP NULL; END LOOP;",
+    "FOR r IN c(1, k := 2) LOOP NULL; END LOOP;",
+    "CASE x WHEN 1, 2 THEN NULL; ELSE y := 1; z := 2; END CASE;",
+    "CASE WHEN a THEN NULL; ELSE CASE y WHEN 1 THEN NULL; ELSE z := 1; END CASE; END CASE;",
+    "CASE x WHEN 1 THEN NULL; ELSE END CASE;",
+    "RETURN QUERY EXECUTE 'x' USING a, b;",
+    "RAISE division_by_zero;",
+    "RAISE SQLSTATE '22012';",
+    "RAISE WARNING unique_violation USING MESSAGE = 'm', HINT = 'h';",
+    "RAISE NOTICE 'x % %', a, b;",
+    "GET STACKED DIAGNOSTICS a = MESSAGE_TEXT, b = PG_EXCEPTION_DETAIL;",
+    "EXECUTE 'x' INTO STRICT a USING b;",
+    "OPEN c NO SCROLL FOR EXECUTE 'x' USING a;",
+    "<<b>> DECLARE q int; BEGIN NULL; EXCEPTION WHEN a OR SQLSTATE '1' THEN RAISE; END b;",
+];
+
+/// #91: no PL/pgSQL statement loses code. CASE lost its ELSE branch, loops lost
+/// their labels, RETURN QUERY EXECUTE lost USING, and RAISE lost a condition
+/// name or SQLSTATE.
+#[test]
+fn plpgsql_statements_keep_their_code() {
+    for statement in PLPGSQL_STATEMENTS {
+        let body = format!("BEGIN\n{statement}\nEND;");
+        for &style in Style::ALL {
+            let once = format_plpgsql(&body, style).unwrap_or_else(|e| panic!("{statement}: {e}"));
+            // A renderer that loses code gives back the body as written.
+            assert_ne!(once, body, "{style}: not formatted");
+            // Compared whole, not as a multiset of tokens: the order counts.
+            assert_eq!(tokens(&once), tokens(&body), "{style}:\n{once}");
+            assert_eq!(
+                format_plpgsql(&once, style).as_ref(),
+                Ok(&once),
+                "{style}: {statement}"
+            );
+        }
+    }
+}
+
+/// A comment at any line break of a statement or PL/pgSQL body is kept, does
+/// not comment out code, and does not move on a second pass.
+#[test]
+fn comments_at_every_line_break_are_kept_and_stable() {
+    type Formatter = fn(&str, Style) -> Result<String, FormatError>;
+    let statements = corpus()
+        .into_iter()
+        .filter(|(_, sql)| sql.contains('\n') && !sql.contains('$'))
+        // The parts of a split string constant move right on each pass when a
+        // comment is between them.
+        .filter(|(_, sql)| !sql.starts_with("SELECT 'foo'\n'bar'"))
+        .map(|(_, sql)| (format as Formatter, sql));
+    let bodies = plpgsql_bodies()
+        .into_iter()
+        .map(|(_, body)| body)
+        // Here, each space is a line break.
+        .chain(
+            PLPGSQL_STATEMENTS
+                .iter()
+                .map(|s| format!("BEGIN {s} END;").replace(' ', "\n")),
+        )
+        .map(|body| (format_plpgsql as Formatter, body));
+    let mut failures = Vec::new();
+    let mut checked = 0;
+    for (run, sql) in statements.chain(bodies) {
+        for separator in [" -- c#\n", "\n-- c#\n", " -- c#\n-- c#\n"] {
+            let mut count = 0;
+            let mut input = String::new();
+            for part in sql.replace('\n', separator).split_inclusive('#') {
+                input.push_str(&part.replace('#', &format!("{count:03}")));
+                count += usize::from(part.ends_with('#'));
+            }
+            for &style in Style::ALL {
+                // A line break inside a constant can make the input invalid.
+                let Ok(once) = run(&input, style) else {
+                    continue;
+                };
+                checked += 1;
+                let lost = (0..count).find(|n| !once.contains(&format!("-- c{n:03}")));
+                if lost.is_some() || run(&once, style).as_ref() != Ok(&once) {
+                    failures.push(format!("{style}, lost {lost:?}:\n{input}\n=>\n{once}"));
+                }
+            }
+        }
+    }
+    assert!(checked > 5000, "only {checked} inputs parsed");
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
 }

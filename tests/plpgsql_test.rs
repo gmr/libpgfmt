@@ -171,3 +171,112 @@ fn plpgsql_cursor_query_ending_in_line_comment_keeps_terminator() {
         assert_eq!(once, twice, "\nStyle: {style}");
     }
 }
+
+/// A comment on its own line stays above the code it describes. It moved up
+/// to the end of the statement before it.
+#[test]
+fn standalone_comments_stay_above_their_code() {
+    let body = "DECLARE
+  -- the id
+  a int;
+BEGIN
+  PERFORM 1; -- trailing
+  -- explains the IF
+  -- in two lines
+  IF a THEN
+    -- in then
+    b := 1;
+    -- end of then
+  ELSE
+    b := 2;
+  END IF;
+  /* explains
+     the RETURN */
+  RETURN 1;
+  -- tail
+END;";
+    assert_eq!(format_plpgsql(body, Style::Aweber).unwrap(), body);
+}
+
+/// A comment next to an expression hides neither the expression nor the
+/// keyword or `;` after it.
+#[test]
+fn comment_next_to_expression_does_not_hide_code() {
+    for (statement, expected) in [
+        ("IF a -- c\n THEN NULL; END IF;", "IF a THEN -- c"),
+        ("IF -- c\n a THEN NULL; END IF;", "IF a THEN -- c"),
+        ("WHILE a -- c\n LOOP NULL; END LOOP;", "WHILE a LOOP -- c"),
+        (
+            "FOR r IN SELECT 1 -- c\n LOOP NULL; END LOOP;",
+            "FOR r IN SELECT 1 LOOP -- c",
+        ),
+        (
+            "CASE x WHEN 1 -- c\n THEN NULL; END CASE;",
+            "WHEN 1 THEN -- c",
+        ),
+        ("RETURN 1 -- c\n ;", "RETURN 1; -- c"),
+        (
+            "RAISE NOTICE '%', a -- c\n USING HINT = 'h';",
+            "RAISE NOTICE '%', a USING HINT = 'h'; -- c",
+        ),
+    ] {
+        let once = format_plpgsql(&format!("BEGIN {statement} END;"), Style::Aweber).unwrap();
+        assert!(once.contains(expected), "{expected}:\n{once}");
+    }
+}
+
+#[test]
+fn comment_after_alias_target_keeps_the_target() {
+    let once = format_plpgsql(
+        "DECLARE a ALIAS FOR $1 /* c */; BEGIN NULL; END;",
+        Style::Aweber,
+    )
+    .unwrap();
+    assert!(once.contains("a ALIAS FOR $1; /* c */"), "{once}");
+}
+
+/// At the end of a branch, the indentation in the source tells if a comment
+/// belongs to that branch or to the next one.
+#[test]
+fn comment_between_branches_keeps_its_level() {
+    let body = "BEGIN
+  CASE x
+    WHEN 1 THEN
+      NULL;
+      -- end of the first branch
+    WHEN 2 THEN
+      NULL;
+    -- about the ELSE
+    ELSE
+      NULL;
+  END CASE;
+END;";
+    assert_eq!(format_plpgsql(body, Style::Aweber).unwrap(), body);
+}
+
+/// A comment that the formatter kept does not hide the loss of an earlier
+/// comment with the same text.
+#[test]
+fn equal_comments_stay_with_their_own_statements() {
+    let body = "BEGIN
+  IF done THEN
+    RETURN 1; /* note */
+  END IF;
+  PERFORM 2 /* note */;
+END;";
+    let source = body.replace("1; /* note */", "1 /* note */;");
+    assert_eq!(format_plpgsql(&source, Style::Aweber).unwrap(), body);
+    assert_eq!(format_plpgsql(body, Style::Aweber).unwrap(), body);
+}
+
+/// Pairing equal comments took cubic time: this body needed seconds in a
+/// release build, and minutes in a debug build.
+#[test]
+fn many_equal_comments_do_not_take_long() {
+    let pair = "  RETURN 1 -- x\n;\n  PERFORM f(1, -- x\n 2);\n";
+    let body = format!("BEGIN\n{}END;", pair.repeat(800));
+    let start = std::time::Instant::now();
+    let once = format_plpgsql(&body, Style::Aweber).unwrap();
+    assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+    assert_eq!(once.matches("-- x").count(), 1600);
+}
