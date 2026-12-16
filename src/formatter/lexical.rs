@@ -426,39 +426,54 @@ pub(crate) fn restore_comments(source: &str, output: &str) -> Option<String> {
     // Only whole comments count: a substring match would also find a dropped
     // comment inside a longer one, or inside a string constant.
     let output_chars: Vec<char> = output.chars().collect();
-    let mut present: HashMap<String, usize> = HashMap::new();
-    for (_, text) in comments_in(&output_chars) {
-        *present.entry(text).or_default() += 1;
+    let output_tokens = match_tokens(&output_chars);
+    let mut present = comments_in(&output_chars);
+    // Equal comments are paired by the token they follow. The rest are paired
+    // by text only, because the formatter can rewrite that token.
+    let mut kept = vec![false; comments.len()];
+    for same_token in [true, false] {
+        for ((offset, text), kept) in comments.iter().zip(&mut kept) {
+            if *kept {
+                continue;
+            }
+            let found = present.iter().position(|(at, t)| {
+                t == text
+                    && (!same_token
+                        || token_before(&output_tokens, *at)
+                            == token_before(&source_tokens, *offset))
+            });
+            if let Some(found) = found {
+                present.remove(found);
+                *kept = true;
+            }
+        }
     }
     let mut leading = Vec::new();
-    let output_tokens = match_tokens(&output_chars);
     // The text to insert at each place: a line end, or (`true`) the end of the
     // line above the next code, for comments on lines of their own. Inserting
     // only after the loop keeps the comments of one place in source order.
     let mut placed: BTreeMap<(usize, bool), String> = BTreeMap::new();
-    for (offset, text) in &comments {
-        if let Some(n) = present.get_mut(text)
-            && *n > 0
-        {
-            *n -= 1;
+    for ((offset, text), kept) in comments.iter().zip(kept) {
+        if kept {
             continue;
         }
         let (before, after) =
             source_tokens.split_at(source_tokens.partition_point(|t| t.2 <= *offset));
-        let Some((anchor, _, source_end)) = before.last() else {
+        let (Some((_, _, source_end)), Some((anchor, nth))) =
+            (before.last(), token_before(&source_tokens, *offset))
+        else {
             leading.push(text.clone());
             continue;
         };
-        let nth = before.iter().filter(|t| t.0 == *anchor).count();
         let mut index = output_tokens
             .iter()
             .enumerate()
-            .filter(|(_, t)| t.0 == *anchor)
+            .filter(|(_, t)| t.0 == anchor)
             .nth(nth - 1)?
             .0;
         // A leading comma is on the line of the next item, but the comment
         // after it in the source belongs to the line of the item before it.
-        if *anchor == ","
+        if anchor == ","
             && index > 0
             && output_chars[output_tokens[index - 1].2..output_tokens[index].1].contains(&'\n')
         {
@@ -521,6 +536,14 @@ pub(crate) fn restore_comments(source: &str, output: &str) -> Option<String> {
         out = format!("{}\n{out}", leading.join("\n"));
     }
     Some(out)
+}
+
+/// The token that ends at or before `offset`, and how many times it occurs up
+/// to there.
+fn token_before(tokens: &[(String, usize, usize)], offset: usize) -> Option<(&str, usize)> {
+    let before = &tokens[..tokens.partition_point(|t| t.2 <= offset)];
+    let token = before.last()?.0.as_str();
+    Some((token, before.iter().filter(|t| t.0 == token).count()))
 }
 
 /// The index of the newline directly before the next line that is not blank,

@@ -253,3 +253,18 @@ fn comment_between_branches_keeps_its_level() {
 END;";
     assert_eq!(format_plpgsql(body, Style::Aweber).unwrap(), body);
 }
+
+/// A comment that the formatter kept does not hide the loss of an earlier
+/// comment with the same text.
+#[test]
+fn equal_comments_stay_with_their_own_statements() {
+    let body = "BEGIN
+  IF done THEN
+    RETURN 1; /* note */
+  END IF;
+  PERFORM 2 /* note */;
+END;";
+    let source = body.replace("1; /* note */", "1 /* note */;");
+    assert_eq!(format_plpgsql(&source, Style::Aweber).unwrap(), body);
+    assert_eq!(format_plpgsql(body, Style::Aweber).unwrap(), body);
+}
