@@ -383,11 +383,7 @@ pub(crate) fn layout_is_safe(body: &str) -> bool {
     true
 }
 
-/// The comments in `text`, each with its character offset.
-pub(crate) fn comments(text: &str) -> Vec<(usize, String)> {
-    comments_in(&text.chars().collect::<Vec<_>>())
-}
-
+/// The comments in `chars`, each with its offset.
 fn comments_in(chars: &[char]) -> Vec<(usize, String)> {
     let mut comments = Vec::new();
     let mut i = 0;
@@ -408,7 +404,8 @@ fn comments_in(chars: &[char]) -> Vec<(usize, String)> {
 /// Put back the comments of `source` that `output` lost, or `None` when one of
 /// them cannot be placed.
 ///
-/// `comments` holds each comment's character offset in `source` and its text.
+/// The comments are found with the lexer and not in the syntax tree: in a
+/// PL/pgSQL body, an embedded expression is one token that holds its comments.
 /// The formatters render the node kinds they know and never see comments, so
 /// every one inside a statement was dropped. Each is re-attached to the output
 /// line that holds the token it followed in the source: at the end of that
@@ -419,12 +416,12 @@ fn comments_in(chars: &[char]) -> Vec<(usize, String)> {
 /// place to put the comment, and the caller falls back to the statement as
 /// written. A comment the output already holds -- a passthrough path kept
 /// it -- is left where it is. See https://github.com/gmr/libpgfmt/issues/62.
-pub(crate) fn restore_comments(
-    source: &str,
-    comments: &[(usize, String)],
-    output: &str,
-) -> Option<String> {
+pub(crate) fn restore_comments(source: &str, output: &str) -> Option<String> {
     let source_chars: Vec<char> = source.chars().collect();
+    let comments = comments_in(&source_chars);
+    if comments.is_empty() {
+        return Some(output.to_string());
+    }
     let source_tokens = match_tokens(&source_chars);
     // Only whole comments count: a substring match would also find a dropped
     // comment inside a longer one, or inside a string constant.
@@ -439,41 +436,51 @@ pub(crate) fn restore_comments(
     // line above the next code, for comments on lines of their own. Inserting
     // only after the loop keeps the comments of one place in source order.
     let mut placed: BTreeMap<(usize, bool), String> = BTreeMap::new();
-    for (offset, text) in comments {
+    for (offset, text) in &comments {
         if let Some(n) = present.get_mut(text)
             && *n > 0
         {
             *n -= 1;
             continue;
         }
-        let before = &source_tokens[..source_tokens.partition_point(|t| t.2 <= *offset)];
+        let (before, after) =
+            source_tokens.split_at(source_tokens.partition_point(|t| t.2 <= *offset));
         let Some((anchor, _, source_end)) = before.last() else {
             leading.push(text.clone());
             continue;
         };
         let nth = before.iter().filter(|t| t.0 == *anchor).count();
-        let &(_, _, end) = output_tokens
+        let mut index = output_tokens
             .iter()
-            .filter(|t| t.0 == *anchor)
-            .nth(nth - 1)?;
+            .enumerate()
+            .filter(|(_, t)| t.0 == *anchor)
+            .nth(nth - 1)?
+            .0;
+        // A leading comma is on the line of the next item, but the comment
+        // after it in the source belongs to the line of the item before it.
+        if *anchor == ","
+            && index > 0
+            && output_chars[output_tokens[index - 1].2..output_tokens[index].1].contains(&'\n')
+        {
+            index -= 1;
+        }
+        let end = output_tokens[index].2;
         let (at, has_comment) = line_end(&output_chars, end);
         let below = line_above_code(&output_chars, at);
+        let code_follows = below.is_some();
         // A comment on lines of its own in the source describes the code
         // below it, so it stays directly above that code. When the formatter
         // joined the code on both sides of it on one line, or no code follows,
         // it goes at the line end.
         let comment_end = offset + text.chars().count();
-        let next = source_tokens
-            .get(before.len())
-            .map_or(source_chars.len(), |t| t.1);
-        let standalone = below.is_some()
+        let next = after.first().map_or(source_chars.len(), |t| t.1);
+        let standalone = code_follows
             && source_chars[*source_end..*offset].contains(&'\n')
             && source_chars[comment_end..next].contains(&'\n')
             && output_tokens
                 .iter()
                 .filter(|t| t.1 >= end && t.2 <= at)
                 .all(|t| matches!(t.0.as_str(), "," | ";" | ")" | "]"));
-        let code_follows = below.is_some();
         let below = below.unwrap_or(at);
         // Never inside another line comment, nor ahead of an earlier comment.
         let own_line = standalone
@@ -484,17 +491,10 @@ pub(crate) fn restore_comments(
                 .is_some_and(|t| ends_in_line_comment(t));
         if own_line {
             let mut indent = indent_at(&output_chars, below + 1);
-            // Above the end of a block, it belongs to the block.
-            if output_tokens.iter().find(|t| t.1 >= at).is_some_and(|t| {
-                matches!(
-                    t.0.as_str(),
-                    "end" | "else" | "elsif" | "elseif" | "exception" | ")"
-                )
-            }) {
-                let start = output_chars[..at]
-                    .iter()
-                    .rposition(|c| *c == '\n')
-                    .map_or(0, |p| p + 1);
+            // A comment indented deeper than the code below it belongs to the
+            // block that ends there.
+            if standalone && column(&source_chars, *offset) > column(&source_chars, next) {
+                let start = at - column(&output_chars, at);
                 indent = indent.max(indent_at(&output_chars, start));
             }
             let insert = placed.entry((below, true)).or_default();
@@ -531,6 +531,11 @@ fn line_above_code(chars: &[char], at: usize) -> Option<usize> {
         .iter()
         .rposition(|c| is_newline(*c))
         .map(|p| at + p)
+}
+
+/// How many characters are before `at` on its line.
+fn column(chars: &[char], at: usize) -> usize {
+    chars[..at].iter().rev().take_while(|c| **c != '\n').count()
 }
 
 /// How many spaces `chars` has from `start` on.
@@ -595,21 +600,30 @@ fn line_end(chars: &[char], from: usize) -> (usize, bool) {
     (chars.len(), has_comment)
 }
 
+/// Whether a formatted PL/pgSQL body has the same code as its source.
+///
+/// The formatter only changes whitespace, keyword case, the spelling ELSEIF,
+/// a repeated DECLARE, and the last `;`. Any other difference is lost code.
+pub(crate) fn same_plpgsql_code(source: &str, output: &str) -> bool {
+    let code = |text: &str| {
+        let mut tokens: Vec<String> = match_tokens(&text.chars().collect::<Vec<_>>())
+            .into_iter()
+            .map(|t| t.0)
+            .filter(|t| t != "declare")
+            .map(|t| if t == "elseif" { "elsif".into() } else { t })
+            .collect();
+        if tokens.last().is_some_and(|t| t == ";") {
+            tokens.pop();
+        }
+        tokens
+    };
+    code(source) == code(output)
+}
+
 /// `text` without the whitespace around it and the comments after it.
 pub(crate) fn trim_comments_end(text: &str) -> &str {
     let chars: Vec<char> = text.chars().collect();
-    let mut kept = 0;
-    let mut i = 0;
-    while i < chars.len() {
-        let (is_code, end) = match scan(&chars, i) {
-            Some((span, end)) => (matches!(span, Span::Literal | Span::Identifier), end),
-            None => (!chars[i].is_whitespace(), i + 1),
-        };
-        if is_code {
-            kept = end;
-        }
-        i = end;
-    }
+    let kept = match_tokens(&chars).last().map_or(0, |t| t.2);
     let end: usize = chars[..kept].iter().map(|c| c.len_utf8()).sum();
     text[..end].trim_start()
 }
@@ -750,60 +764,56 @@ mod tests {
     }
 
     #[test]
+    fn lost_plpgsql_code_is_found() {
+        let source =
+            "declare a int; declare b int; begin -- c\n if x then elseif y then end if; end";
+        let output = "DECLARE a int; b int; BEGIN IF x THEN ELSIF y THEN END IF; END;";
+        assert!(same_plpgsql_code(source, output));
+        assert!(!same_plpgsql_code(
+            source,
+            &output.replace("ELSIF y", "ELSIF ")
+        ));
+        assert!(!same_plpgsql_code("SELECT 'A';", "SELECT 'a';"));
+    }
+
+    #[test]
     fn comments_are_reattached_to_their_line() {
         let source = "SELECT city FROM weather WHERE city LIKE 'S%' -- only S\nGROUP BY city";
-        let offset = source.find("--").unwrap();
-        let comments = [(source[..offset].chars().count(), "-- only S".to_string())];
         let output = "  SELECT city\n    FROM weather\n   WHERE city LIKE 'S%'\nGROUP BY city;";
         assert_eq!(
-            restore_comments(source, &comments, output).unwrap(),
+            restore_comments(source, output).unwrap(),
             "  SELECT city\n    FROM weather\n   WHERE city LIKE 'S%' -- only S\nGROUP BY city;"
         );
         // Already present: left alone.
         let kept = "SELECT 1 -- x";
-        assert_eq!(
-            restore_comments(kept, &[(9, "-- x".to_string())], kept).unwrap(),
-            kept
-        );
+        assert_eq!(restore_comments(kept, kept).unwrap(), kept);
         // Only a whole comment counts as present, not one inside another
         // comment or inside a string constant.
         for (output, restored) in [
             ("SELECT 1 -- x y", "SELECT 1 -- x y\n\n-- x"),
             ("SELECT 1, '-- x'", "SELECT 1, '-- x' -- x"),
         ] {
-            assert_eq!(
-                restore_comments("SELECT 1 -- x", &[(9, "-- x".to_string())], output).unwrap(),
-                restored
-            );
+            assert_eq!(restore_comments("SELECT 1 -- x", output).unwrap(), restored);
         }
         // A bare carriage return ends the line, also after a line comment.
         let chars: Vec<char> = "a -- c\rb\nd".chars().collect();
         assert_eq!(line_end(&chars, 1), (6, true));
         assert_eq!(
-            restore_comments(
-                "SELECT a -- x",
-                &[(9, "-- x".to_string())],
-                "SELECT a -- y\rFROM t"
-            )
-            .unwrap(),
+            restore_comments("SELECT a -- x", "SELECT a -- y\rFROM t").unwrap(),
             "SELECT a -- y\n-- x\rFROM t"
         );
         // Comments on one line keep their order when the output moved tokens.
-        let comments = [(2, "-- 1"), (7, "-- 2"), (14, "-- 3"), (21, "-- 4")]
-            .map(|(offset, text)| (offset, text.to_string()));
         assert_eq!(
-            restore_comments("a -- 1\n-- 2\nb -- 3\nc -- 4", &comments, "a c\nb").unwrap(),
+            restore_comments("a -- 1\n-- 2\nb -- 3\nc -- 4", "a c\nb").unwrap(),
             "a c -- 1\n-- 2\n-- 4\nb -- 3"
         );
-        // The anchor was rewritten: no place for the comment.
-        assert!(
-            restore_comments(
-                "SELECT a::int -- x",
-                &[(14, "-- x".to_string())],
-                "SELECT a::INTEGER;"
-            )
-            .is_none()
+        // With leading commas, the comma is on the line of the next item.
+        assert_eq!(
+            restore_comments("a, -- 1\n-- 2\nb -- 3", "a\n, b").unwrap(),
+            "a -- 1\n-- 2\n, b -- 3"
         );
+        // The anchor was rewritten: no place for the comment.
+        assert!(restore_comments("SELECT a::int -- x", "SELECT a::INTEGER;").is_none());
     }
 
     #[test]

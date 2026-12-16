@@ -760,17 +760,17 @@ impl<'a> Formatter<'a> {
                 let mut constraint_elements: Vec<(Option<String>, String, ElementComments, &str)> =
                     Vec::new();
 
-                for (elem_node, comments) in &grouped {
-                    let src = self.text(*elem_node);
-                    match self.classify_table_element(*elem_node) {
+                for (elem_node, comments) in grouped {
+                    let src = self.text(elem_node);
+                    match self.classify_table_element(elem_node) {
                         TableElementKind::PrimaryKey(text) => {
-                            pk_elements.push((text, comments.clone(), src));
+                            pk_elements.push((text, comments, src));
                         }
                         TableElementKind::Column(name, typename, constraints) => {
-                            col_elements.push((name, typename, constraints, comments.clone(), src));
+                            col_elements.push((name, typename, constraints, comments, src));
                         }
                         TableElementKind::Constraint(name, body) => {
-                            constraint_elements.push((name, body, comments.clone(), src));
+                            constraint_elements.push((name, body, comments, src));
                         }
                     }
                 }
@@ -790,25 +790,25 @@ impl<'a> Formatter<'a> {
                 // Build ordered list of (rendered item, comments):
                 // PKs first, then columns, then constraints.
                 let mut all_items: Vec<(String, ElementComments, &str)> = Vec::new();
-                for (pk, comments, src) in &pk_elements {
-                    all_items.push((pk.clone(), comments.clone(), src));
+                for (pk, comments, src) in pk_elements {
+                    all_items.push((pk, comments, src));
                 }
-                for (name, typename, constraints, comments, src) in &col_elements {
+                for (name, typename, constraints, comments, src) in col_elements {
                     all_items.push((
                         render_aligned_column(
-                            name,
-                            typename,
-                            constraints,
+                            &name,
+                            &typename,
+                            &constraints,
                             max_name_len,
                             max_type_len,
                         ),
-                        comments.clone(),
+                        comments,
                         src,
                     ));
                 }
                 // Table constraints: CONSTRAINT name on one line,
                 // CHECK(...) on the next, both aligned with the type column.
-                for (name, body, comments, src) in &constraint_elements {
+                for (name, body, comments, src) in constraint_elements {
                     let constraint_padding = " ".repeat(max_name_len + 1);
                     if let Some(cname) = name {
                         all_items.push((
@@ -816,15 +816,11 @@ impl<'a> Formatter<'a> {
                                 "{constraint_padding}{} {cname}\n{constraint_padding}{body}",
                                 self.kw("CONSTRAINT")
                             ),
-                            comments.clone(),
+                            comments,
                             src,
                         ));
                     } else {
-                        all_items.push((
-                            format!("{constraint_padding}{body}"),
-                            comments.clone(),
-                            src,
-                        ));
+                        all_items.push((format!("{constraint_padding}{body}"), comments, src));
                     }
                 }
 
@@ -832,23 +828,15 @@ impl<'a> Formatter<'a> {
                 // comma on the last line (constraints span two lines).
                 let mut rendered: Vec<(String, ElementComments)> = Vec::new();
                 let total = all_items.len();
-                for (i, (item, comments, src)) in all_items.iter().enumerate() {
+                for (i, (item, comments, src)) in all_items.into_iter().enumerate() {
                     let comma = if i < total - 1 { "," } else { "" };
-                    let mut phys: Vec<String> = Vec::new();
-                    if item.contains('\n') {
-                        let item_lines: Vec<&str> = item.lines().collect();
-                        for (j, line) in item_lines.iter().enumerate() {
-                            if j == item_lines.len() - 1 {
-                                phys.push(format!("{indent}{line}{comma}"));
-                            } else {
-                                phys.push(format!("{indent}{line}"));
-                            }
-                        }
-                    } else {
-                        phys.push(format!("{indent}{item}{comma}"));
-                    }
-                    let phys = lexical::restore_literals(src, &phys.join("\n"));
-                    rendered.push((phys, comments.clone()));
+                    let text = item
+                        .lines()
+                        .map(|line| format!("{indent}{line}"))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let text = lexical::restore_literals(src, &format!("{text}{comma}"));
+                    rendered.push((text, comments));
                 }
 
                 push_aligned_elements(&mut lines, &rendered, indent);
@@ -1743,8 +1731,8 @@ impl<'a> Formatter<'a> {
             if self.config.river {
                 // Classify all elements, keeping their original order.
                 let classified: Vec<_> = grouped
-                    .iter()
-                    .map(|(e, comments)| (self.classify_table_element(*e), comments.clone()))
+                    .into_iter()
+                    .map(|(e, comments)| (self.classify_table_element(e), comments))
                     .collect();
 
                 // Compute column-alignment widths from Column elements only.
@@ -1775,14 +1763,14 @@ impl<'a> Formatter<'a> {
                 // constraints render inline), then align trailing comments.
                 let total = classified.len();
                 let mut rendered: Vec<(String, ElementComments)> = Vec::new();
-                for (i, (elem, comments)) in classified.iter().enumerate() {
+                for (i, (elem, comments)) in classified.into_iter().enumerate() {
                     let comma = if i < total - 1 { "," } else { "" };
                     let text = match elem {
                         TableElementKind::Column(name, typename, constraints) => {
                             render_aligned_column(
-                                name,
-                                typename,
-                                constraints,
+                                &name,
+                                &typename,
+                                &constraints,
                                 max_name_len,
                                 max_type_len,
                             )
@@ -1793,7 +1781,7 @@ impl<'a> Formatter<'a> {
                         TableElementKind::PrimaryKey(text)
                         | TableElementKind::Constraint(None, text) => text.clone(),
                     };
-                    rendered.push((format!("{indent}{text}{comma}"), comments.clone()));
+                    rendered.push((format!("{indent}{text}{comma}"), comments));
                 }
 
                 push_aligned_elements(&mut lines, &rendered, indent);
@@ -2014,7 +2002,6 @@ impl<'a> Formatter<'a> {
 }
 
 /// The comments that belong to one table element.
-#[derive(Clone)]
 struct ElementComments {
     /// Comments on lines of their own above the element.
     above: Vec<String>,

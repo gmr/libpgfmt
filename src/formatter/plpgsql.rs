@@ -58,6 +58,12 @@ impl<'a> Formatter<'a> {
         lexical::trim_comments_end(self.text(node))
     }
 
+    /// The text of the first embedded expression in `node`, or nothing.
+    fn child_expr(&self, node: Node<'a>) -> &'a str {
+        node.find_child("sql_expression")
+            .map_or("", |n| self.expr_text(n))
+    }
+
     fn format_decl_sect(&self, node: Node<'a>, indent_level: usize, lines: &mut Vec<String>) {
         let mut cursor = node.walk();
         for child in node.named_children(&mut cursor) {
@@ -79,6 +85,7 @@ impl<'a> Formatter<'a> {
             if decl.has_child("kw_alias") {
                 let target = decl
                     .named_children(&mut decl.walk())
+                    .filter(|c| !c.is_extra())
                     .last()
                     .map(|n| self.text(n).trim().to_string())
                     .unwrap_or_default();
@@ -171,10 +178,7 @@ impl<'a> Formatter<'a> {
                             parts.push(self.kw("EXECUTE"));
                         }
                     }
-                    let expr = child
-                        .find_child("sql_expression")
-                        .map(|n| self.expr_text(n))
-                        .unwrap_or("");
+                    let expr = self.child_expr(child);
                     if !expr.is_empty() {
                         parts.push(expr.to_string());
                     }
@@ -235,17 +239,13 @@ impl<'a> Formatter<'a> {
                 "kw_if" => {
                     if i == 0 {
                         // Opening IF.
-                        let cond = children
-                            .get(i + 1)
-                            .filter(|c| c.kind() == "sql_expression")
-                            .map(|c| self.expr_text(*c))
-                            .unwrap_or("");
+                        let cond = self.child_expr(node);
                         lines.push(format!(
                             "{indent}{} {cond} {}",
                             self.kw("IF"),
                             self.kw("THEN")
                         ));
-                        i += 3; // skip cond and THEN
+                        i += 1;
                     } else {
                         i += 1; // closing IF (END IF)
                     }
@@ -286,10 +286,7 @@ impl<'a> Formatter<'a> {
         let indent = "  ".repeat(indent_level);
         let inner_indent_level = indent_level + 1;
 
-        let cond = node
-            .find_child("sql_expression")
-            .map(|n| self.expr_text(n))
-            .unwrap_or("");
+        let cond = self.child_expr(node);
         lines.push(format!(
             "{indent}{} {cond} {}",
             self.kw("ELSIF"),
@@ -328,10 +325,7 @@ impl<'a> Formatter<'a> {
 
         // WHILE condition or just LOOP.
         if node.kind() == "stmt_while" {
-            let cond = node
-                .find_child("sql_expression")
-                .map(|n| self.expr_text(n))
-                .unwrap_or("");
+            let cond = self.child_expr(node);
             lines.push(format!(
                 "{indent}{} {cond} {}",
                 self.kw("WHILE"),
@@ -365,11 +359,11 @@ impl<'a> Formatter<'a> {
                     "for_integer_range" | "for_query" | "for_cursor" | "for_dynamic"
                 )
             })
-            .map(|variant| match variant.find_child("kw_loop") {
-                Some(loop_kw) => lexical::trim_comments_end(
-                    &self.source[variant.start_byte()..loop_kw.start_byte()],
-                ),
-                None => self.expr_text(variant),
+            .map(|variant| {
+                let end = variant
+                    .find_child("kw_loop")
+                    .map_or(variant.end_byte(), |k| k.start_byte());
+                lexical::trim_comments_end(&self.source[variant.start_byte()..end])
             })
             .unwrap_or_default();
 
@@ -395,19 +389,13 @@ impl<'a> Formatter<'a> {
         let inner_indent_level = indent_level + 1;
         let inner_indent = "  ".repeat(inner_indent_level);
 
-        let expr = node
-            .find_child("sql_expression")
-            .map(|n| self.expr_text(n))
-            .unwrap_or("");
+        let expr = self.child_expr(node);
         lines.push(format!("{indent}{} {expr}", self.kw("CASE")));
 
         let mut cursor = node.walk();
         for child in node.named_children(&mut cursor) {
             if child.kind() == "case_when" {
-                let when_expr = child
-                    .find_child("sql_expression")
-                    .map(|n| self.expr_text(n))
-                    .unwrap_or("");
+                let when_expr = self.child_expr(child);
                 lines.push(format!(
                     "{inner_indent}{} {when_expr} {}",
                     self.kw("WHEN"),

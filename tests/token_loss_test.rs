@@ -516,6 +516,8 @@ fn plpgsql_statements_keep_their_code() {
         let body = format!("BEGIN\n{statement}\nEND;");
         for &style in Style::ALL {
             let once = format_plpgsql(&body, style).unwrap_or_else(|e| panic!("{statement}: {e}"));
+            // A renderer that loses code gives back the body as written.
+            assert_ne!(once, body, "{style}: not formatted");
             // Compared whole, not as a multiset of tokens: the order counts.
             assert_eq!(tokens(&once), tokens(&body), "{style}:\n{once}");
             assert_eq!(
@@ -534,14 +536,21 @@ fn comments_at_every_line_break_are_kept_and_stable() {
     type Formatter = fn(&str, Style) -> Result<String, FormatError>;
     let statements = corpus()
         .into_iter()
-        .filter(|(_, sql)| !sql.contains('$'))
+        .filter(|(_, sql)| sql.contains('\n') && !sql.contains('$'))
         // The parts of a split string constant move right on each pass when a
         // comment is between them.
         .filter(|(_, sql)| !sql.starts_with("SELECT 'foo'\n'bar'"))
         .map(|(_, sql)| (format as Formatter, sql));
     let bodies = plpgsql_bodies()
         .into_iter()
-        .map(|(_, body)| (format_plpgsql as Formatter, body));
+        .map(|(_, body)| body)
+        // Here, each space is a line break.
+        .chain(
+            PLPGSQL_STATEMENTS
+                .iter()
+                .map(|s| format!("BEGIN {s} END;").replace(' ', "\n")),
+        )
+        .map(|body| (format_plpgsql as Formatter, body));
     let mut failures = Vec::new();
     let mut checked = 0;
     for (run, sql) in statements.chain(bodies) {

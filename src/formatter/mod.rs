@@ -255,13 +255,7 @@ impl<'a> Formatter<'a> {
     /// losing the comment. See [`lexical::restore_comments`].
     fn restore_comments(&self, stmt: Node<'a>, formatted: String) -> String {
         let source = self.text(stmt);
-        // Not from the syntax tree: in a PL/pgSQL body, an embedded expression
-        // is one token that holds its comments.
-        let comments = lexical::comments(source);
-        if comments.is_empty() {
-            return formatted;
-        }
-        if let Some(restored) = lexical::restore_comments(source, &comments, &formatted) {
+        if let Some(restored) = lexical::restore_comments(source, &formatted) {
             return restored;
         }
         let mut verbatim = lexical::collapse_whitespace(source);
@@ -294,9 +288,13 @@ impl<'a> Formatter<'a> {
             }
             lines.push(body);
             let body = lexical::restore_literals(self.text(root), &lines.join("\n"));
-            return Ok(self.restore_comments(root, body));
+            // A renderer that does not know a node drops its code without an
+            // error. Never return such a body: keep it as written.
+            if lexical::same_plpgsql_code(self.text(root), &body) {
+                return Ok(self.restore_comments(root, body));
+            }
         }
-        // Fallback: return normalized source.
+        // Fallback: the source as written.
         Ok(root.text(self.source).to_string())
     }
 
