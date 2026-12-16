@@ -6,7 +6,7 @@
 //! load-bearing. This module gives those passes one shared notion of where
 //! such a span starts and ends.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// What a scanned span is, so a caller can treat literals and comments
 /// differently.
@@ -402,7 +402,6 @@ pub(crate) fn restore_comments(
     output: &str,
 ) -> Option<String> {
     let source_tokens = match_tokens(&source.chars().collect::<Vec<_>>());
-    let mut out = output.to_string();
     // Only whole comments count: a substring match would also find a dropped
     // comment inside a longer one, or inside a string constant.
     let output_chars: Vec<char> = output.chars().collect();
@@ -420,6 +419,11 @@ pub(crate) fn restore_comments(
         }
     }
     let mut leading = Vec::new();
+    let output_tokens = match_tokens(&output_chars);
+    // For each line end that gets comments: whether the line has a line
+    // comment by now, and the text to insert. Inserting only after the loop
+    // keeps the comments of one line in source order.
+    let mut placed: BTreeMap<usize, (bool, String)> = BTreeMap::new();
     for (offset, text) in comments {
         if let Some(n) = present.get_mut(text)
             && *n > 0
@@ -437,25 +441,34 @@ pub(crate) fn restore_comments(
             continue;
         };
         let nth = before.iter().filter(|t| **t == anchor).count();
-        let chars: Vec<char> = out.chars().collect();
-        let tokens = match_tokens(&chars);
-        let &(_, _, end) = tokens.iter().filter(|t| t.0 == anchor).nth(nth - 1)?;
-        let (at, line_has_comment) = line_end(&chars, end);
-        let insert = if line_has_comment {
+        let &(_, _, end) = output_tokens
+            .iter()
+            .filter(|t| t.0 == anchor)
+            .nth(nth - 1)?;
+        let (at, has_comment) = line_end(&output_chars, end);
+        let (has_comment, insert) = placed.entry(at).or_insert((has_comment, String::new()));
+        if *has_comment {
             // Never inside another line comment: give this one its own line.
-            let start = chars[..at]
+            let start = output_chars[..at]
                 .iter()
                 .rposition(|c| *c == '\n')
                 .map_or(0, |p| p + 1);
-            let indent: String = chars[start..at].iter().take_while(|c| **c == ' ').collect();
-            format!("\n{indent}{text}")
+            insert.push('\n');
+            insert.extend(output_chars[start..at].iter().take_while(|c| **c == ' '));
         } else {
-            format!(" {text}")
-        };
-        out = chars[..at].iter().collect::<String>()
-            + &insert
-            + &chars[at..].iter().collect::<String>();
+            insert.push(' ');
+        }
+        insert.push_str(text);
+        *has_comment |= text.starts_with("--");
     }
+    let mut out = String::new();
+    let mut from = 0;
+    for (at, (_, insert)) in placed {
+        out.extend(&output_chars[from..at]);
+        out.push_str(&insert);
+        from = at;
+    }
+    out.extend(&output_chars[from..]);
     if !leading.is_empty() {
         out = format!("{}\n{out}", leading.join("\n"));
     }
@@ -692,6 +705,13 @@ mod tests {
             )
             .unwrap(),
             "SELECT a -- y\n-- x\rFROM t"
+        );
+        // Comments on one line keep their order when the output moved tokens.
+        let comments = [(2, "-- 1"), (7, "-- 2"), (14, "-- 3"), (21, "-- 4")]
+            .map(|(offset, text)| (offset, text.to_string()));
+        assert_eq!(
+            restore_comments("a -- 1\n-- 2\nb -- 3\nc -- 4", &comments, "a c\nb").unwrap(),
+            "a c -- 1\n-- 2\n-- 4\nb -- 3"
         );
         // The anchor was rewritten: no place for the comment.
         assert!(
