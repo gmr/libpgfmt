@@ -171,3 +171,54 @@ fn plpgsql_cursor_query_ending_in_line_comment_keeps_terminator() {
         assert_eq!(once, twice, "\nStyle: {style}");
     }
 }
+
+/// A comment on its own line stays above the code it describes. It moved up
+/// to the end of the statement before it.
+#[test]
+fn standalone_comments_stay_above_their_code() {
+    let body = "DECLARE
+  -- the id
+  a int;
+BEGIN
+  PERFORM 1; -- trailing
+  -- explains the IF
+  -- in two lines
+  IF a THEN
+    -- in then
+    b := 1;
+    -- end of then
+  ELSE
+    b := 2;
+  END IF;
+  /* explains
+     the RETURN */
+  RETURN 1;
+  -- tail
+END;";
+    assert_eq!(format_plpgsql(body, Style::Aweber).unwrap(), body);
+}
+
+/// The keyword or `;` after an expression is not put inside its comment.
+#[test]
+fn comment_after_expression_does_not_hide_code() {
+    for (statement, expected) in [
+        ("IF a -- c\n THEN NULL; END IF;", "IF a THEN -- c"),
+        ("WHILE a -- c\n LOOP NULL; END LOOP;", "WHILE a LOOP -- c"),
+        (
+            "FOR r IN SELECT 1 -- c\n LOOP NULL; END LOOP;",
+            "FOR r IN SELECT 1 LOOP -- c",
+        ),
+        (
+            "CASE x WHEN 1 -- c\n THEN NULL; END CASE;",
+            "WHEN 1 THEN -- c",
+        ),
+        ("RETURN 1 -- c\n ;", "RETURN 1; -- c"),
+        (
+            "RAISE NOTICE '%', a -- c\n USING HINT = 'h';",
+            "RAISE NOTICE '%', a USING HINT = 'h'; -- c",
+        ),
+    ] {
+        let once = format_plpgsql(&format!("BEGIN {statement} END;"), Style::Aweber).unwrap();
+        assert!(once.contains(expected), "{expected}:\n{once}");
+    }
+}

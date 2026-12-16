@@ -25,7 +25,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use libpgfmt::{format, format_plpgsql, style::Style};
+use libpgfmt::{error::FormatError, format, format_plpgsql, style::Style};
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -525,4 +525,46 @@ fn plpgsql_statements_keep_their_code() {
             );
         }
     }
+}
+
+/// A comment at any line break of a statement or PL/pgSQL body is kept, does
+/// not comment out code, and does not move on a second pass.
+#[test]
+fn comments_at_every_line_break_are_kept_and_stable() {
+    type Formatter = fn(&str, Style) -> Result<String, FormatError>;
+    let statements = corpus()
+        .into_iter()
+        .filter(|(_, sql)| !sql.contains('$'))
+        // The parts of a split string constant move right on each pass when a
+        // comment is between them.
+        .filter(|(_, sql)| !sql.starts_with("SELECT 'foo'\n'bar'"))
+        .map(|(_, sql)| (format as Formatter, sql));
+    let bodies = plpgsql_bodies()
+        .into_iter()
+        .map(|(_, body)| (format_plpgsql as Formatter, body));
+    let mut failures = Vec::new();
+    let mut checked = 0;
+    for (run, sql) in statements.chain(bodies) {
+        for separator in [" -- c#\n", "\n-- c#\n", " -- c#\n-- c#\n"] {
+            let mut count = 0;
+            let mut input = String::new();
+            for part in sql.replace('\n', separator).split_inclusive('#') {
+                input.push_str(&part.replace('#', &format!("{count:03}")));
+                count += usize::from(part.ends_with('#'));
+            }
+            for &style in Style::ALL {
+                // A line break inside a constant can make the input invalid.
+                let Ok(once) = run(&input, style) else {
+                    continue;
+                };
+                checked += 1;
+                let lost = (0..count).find(|n| !once.contains(&format!("-- c{n:03}")));
+                if lost.is_some() || run(&once, style).as_ref() != Ok(&once) {
+                    failures.push(format!("{style}, lost {lost:?}:\n{input}\n=>\n{once}"));
+                }
+            }
+        }
+    }
+    assert!(checked > 5000, "only {checked} inputs parsed");
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
 }

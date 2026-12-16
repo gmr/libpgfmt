@@ -255,22 +255,12 @@ impl<'a> Formatter<'a> {
     /// losing the comment. See [`lexical::restore_comments`].
     fn restore_comments(&self, stmt: Node<'a>, formatted: String) -> String {
         let source = self.text(stmt);
-        let mut comments = Vec::new();
-        let mut stack = vec![stmt];
-        while let Some(node) = stack.pop() {
-            if node.kind() == "comment" {
-                let offset = source[..node.start_byte() - stmt.start_byte()]
-                    .chars()
-                    .count();
-                comments.push((offset, self.text(node).trim_end().to_string()));
-            }
-            let mut cursor = node.walk();
-            stack.extend(node.children(&mut cursor));
-        }
+        // Not from the syntax tree: in a PL/pgSQL body, an embedded expression
+        // is one token that holds its comments.
+        let comments = lexical::comments(source);
         if comments.is_empty() {
             return formatted;
         }
-        comments.sort_by_key(|(offset, _)| *offset);
         if let Some(restored) = lexical::restore_comments(source, &comments, &formatted) {
             return restored;
         }

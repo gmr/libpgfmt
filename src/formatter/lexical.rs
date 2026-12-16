@@ -383,13 +383,36 @@ pub(crate) fn layout_is_safe(body: &str) -> bool {
     true
 }
 
+/// The comments in `text`, each with its character offset.
+pub(crate) fn comments(text: &str) -> Vec<(usize, String)> {
+    comments_in(&text.chars().collect::<Vec<_>>())
+}
+
+fn comments_in(chars: &[char]) -> Vec<(usize, String)> {
+    let mut comments = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if let Some((span, end)) = scan(chars, i) {
+            if matches!(span, Span::LineComment | Span::BlockComment) {
+                let text: String = chars[i..end].iter().collect();
+                comments.push((i, text.trim_end().to_string()));
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    comments
+}
+
 /// Put back the comments of `source` that `output` lost, or `None` when one of
 /// them cannot be placed.
 ///
 /// `comments` holds each comment's character offset in `source` and its text.
 /// The formatters render the node kinds they know and never see comments, so
-/// every one inside a statement was dropped. Each is re-attached at the end of
-/// the output line that holds the token it followed in the source: the same
+/// every one inside a statement was dropped. Each is re-attached to the output
+/// line that holds the token it followed in the source: at the end of that
+/// line, or below it when the comment has lines of its own. That is the same
 /// token, found by counting how many times it occurs before the comment.
 /// Words compare case-insensitively, so keyword casing does not matter. When
 /// the formatter rewrote that token (`int` to `INTEGER`, say) there is no
@@ -401,29 +424,21 @@ pub(crate) fn restore_comments(
     comments: &[(usize, String)],
     output: &str,
 ) -> Option<String> {
-    let source_tokens = match_tokens(&source.chars().collect::<Vec<_>>());
+    let source_chars: Vec<char> = source.chars().collect();
+    let source_tokens = match_tokens(&source_chars);
     // Only whole comments count: a substring match would also find a dropped
     // comment inside a longer one, or inside a string constant.
     let output_chars: Vec<char> = output.chars().collect();
     let mut present: HashMap<String, usize> = HashMap::new();
-    let mut i = 0;
-    while i < output_chars.len() {
-        if let Some((span, end)) = scan(&output_chars, i) {
-            if matches!(span, Span::LineComment | Span::BlockComment) {
-                let text: String = output_chars[i..end].iter().collect();
-                *present.entry(text.trim_end().to_string()).or_default() += 1;
-            }
-            i = end;
-        } else {
-            i += 1;
-        }
+    for (_, text) in comments_in(&output_chars) {
+        *present.entry(text).or_default() += 1;
     }
     let mut leading = Vec::new();
     let output_tokens = match_tokens(&output_chars);
-    // For each line end that gets comments: whether the line has a line
-    // comment by now, and the text to insert. Inserting only after the loop
-    // keeps the comments of one line in source order.
-    let mut placed: BTreeMap<usize, (bool, String)> = BTreeMap::new();
+    // The text to insert at each place: a line end, or (`true`) the end of the
+    // line above the next code, for comments on lines of their own. Inserting
+    // only after the loop keeps the comments of one place in source order.
+    let mut placed: BTreeMap<(usize, bool), String> = BTreeMap::new();
     for (offset, text) in comments {
         if let Some(n) = present.get_mut(text)
             && *n > 0
@@ -431,39 +446,72 @@ pub(crate) fn restore_comments(
             *n -= 1;
             continue;
         }
-        let before: Vec<&str> = source_tokens
-            .iter()
-            .filter(|t| t.2 <= *offset)
-            .map(|t| t.0.as_str())
-            .collect();
-        let Some(&anchor) = before.last() else {
+        let before = &source_tokens[..source_tokens.partition_point(|t| t.2 <= *offset)];
+        let Some((anchor, _, source_end)) = before.last() else {
             leading.push(text.clone());
             continue;
         };
-        let nth = before.iter().filter(|t| **t == anchor).count();
+        let nth = before.iter().filter(|t| t.0 == *anchor).count();
         let &(_, _, end) = output_tokens
             .iter()
-            .filter(|t| t.0 == anchor)
+            .filter(|t| t.0 == *anchor)
             .nth(nth - 1)?;
         let (at, has_comment) = line_end(&output_chars, end);
-        let (has_comment, insert) = placed.entry(at).or_insert((has_comment, String::new()));
-        if *has_comment {
-            // Never inside another line comment: give this one its own line.
-            let start = output_chars[..at]
+        let below = line_above_code(&output_chars, at);
+        // A comment on lines of its own in the source describes the code
+        // below it, so it stays directly above that code. When the formatter
+        // joined the code on both sides of it on one line, or no code follows,
+        // it goes at the line end.
+        let comment_end = offset + text.chars().count();
+        let next = source_tokens
+            .get(before.len())
+            .map_or(source_chars.len(), |t| t.1);
+        let standalone = below.is_some()
+            && source_chars[*source_end..*offset].contains(&'\n')
+            && source_chars[comment_end..next].contains(&'\n')
+            && output_tokens
                 .iter()
-                .rposition(|c| *c == '\n')
-                .map_or(0, |p| p + 1);
-            insert.push('\n');
-            insert.extend(output_chars[start..at].iter().take_while(|c| **c == ' '));
+                .filter(|t| t.1 >= end && t.2 <= at)
+                .all(|t| matches!(t.0.as_str(), "," | ";" | ")" | "]"));
+        let code_follows = below.is_some();
+        let below = below.unwrap_or(at);
+        // Never inside another line comment, nor ahead of an earlier comment.
+        let own_line = standalone
+            || has_comment
+            || placed.contains_key(&(below, true))
+            || placed
+                .get(&(at, false))
+                .is_some_and(|t| ends_in_line_comment(t));
+        if own_line {
+            let mut indent = indent_at(&output_chars, below + 1);
+            // Above the end of a block, it belongs to the block.
+            if output_tokens.iter().find(|t| t.1 >= at).is_some_and(|t| {
+                matches!(
+                    t.0.as_str(),
+                    "end" | "else" | "elsif" | "elseif" | "exception" | ")"
+                )
+            }) {
+                let start = output_chars[..at]
+                    .iter()
+                    .rposition(|c| *c == '\n')
+                    .map_or(0, |p| p + 1);
+                indent = indent.max(indent_at(&output_chars, start));
+            }
+            let insert = placed.entry((below, true)).or_default();
+            // After the end of the statement, a comment is a paragraph of its
+            // own, as `Formatter::format_root` writes it.
+            insert.push_str(if code_follows { "\n" } else { "\n\n" });
+            insert.extend(std::iter::repeat_n(' ', indent));
+            insert.push_str(text);
         } else {
+            let insert = placed.entry((at, false)).or_default();
             insert.push(' ');
+            insert.push_str(text);
         }
-        insert.push_str(text);
-        *has_comment |= text.starts_with("--");
     }
     let mut out = String::new();
     let mut from = 0;
-    for (at, (_, insert)) in placed {
+    for ((at, _), insert) in placed {
         out.extend(&output_chars[from..at]);
         out.push_str(&insert);
         from = at;
@@ -473,6 +521,21 @@ pub(crate) fn restore_comments(
         out = format!("{}\n{out}", leading.join("\n"));
     }
     Some(out)
+}
+
+/// The index of the newline directly before the next line that is not blank,
+/// counting from the line end `at`, or `None` when only blank lines follow.
+fn line_above_code(chars: &[char], at: usize) -> Option<usize> {
+    let code = at + chars[at..].iter().position(|c| !c.is_whitespace())?;
+    chars[at..code]
+        .iter()
+        .rposition(|c| is_newline(*c))
+        .map(|p| at + p)
+}
+
+/// How many spaces `chars` has from `start` on.
+fn indent_at(chars: &[char], start: usize) -> usize {
+    chars.iter().skip(start).take_while(|c| **c == ' ').count()
 }
 
 /// Words, constants and punctuation in `chars`, each with its character range,
@@ -530,6 +593,25 @@ fn line_end(chars: &[char], from: usize) -> (usize, bool) {
         }
     }
     (chars.len(), has_comment)
+}
+
+/// `text` without the whitespace around it and the comments after it.
+pub(crate) fn trim_comments_end(text: &str) -> &str {
+    let chars: Vec<char> = text.chars().collect();
+    let mut kept = 0;
+    let mut i = 0;
+    while i < chars.len() {
+        let (is_code, end) = match scan(&chars, i) {
+            Some((span, end)) => (matches!(span, Span::Literal | Span::Identifier), end),
+            None => (!chars[i].is_whitespace(), i + 1),
+        };
+        if is_code {
+            kept = end;
+        }
+        i = end;
+    }
+    let end: usize = chars[..kept].iter().map(|c| c.len_utf8()).sum();
+    text[..end].trim_start()
 }
 
 /// Whether `text` ends inside a `--` comment, so that anything appended on
@@ -686,7 +768,7 @@ mod tests {
         // Only a whole comment counts as present, not one inside another
         // comment or inside a string constant.
         for (output, restored) in [
-            ("SELECT 1 -- x y", "SELECT 1 -- x y\n-- x"),
+            ("SELECT 1 -- x y", "SELECT 1 -- x y\n\n-- x"),
             ("SELECT 1, '-- x'", "SELECT 1, '-- x' -- x"),
         ] {
             assert_eq!(
